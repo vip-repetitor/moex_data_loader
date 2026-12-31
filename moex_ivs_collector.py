@@ -300,15 +300,16 @@ class ISSClient:
         url = self.base_url + path.lstrip("/")
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        if not raw and not url.endswith((".json", ".xml", ".csv")) and "?" not in url:
-            url += ".json"
-        elif not raw and "?" not in url:
-            url += ".json"
+        if not raw:
+            # ISS без расширения отдаёт HTML вместо JSON: .json обязателен и ставится ПЕРЕД query string
+            head, sep, qs = url.partition("?")
+            if not head.endswith((".json", ".xml", ".csv")):
+                url = head + ".json" + (sep + qs if sep else "")
         last_err: Exception | None = None
         for attempt in range(retries):
             self._throttle()
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "ivs-collector/2.0"})
+                req = urllib.request.Request(url, headers={"User-Agent": "ivs-collector/2.0", "Accept": "application/json"})
                 with urllib.request.urlopen(req, timeout=self.timeout, context=self.ssl_context) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
@@ -3167,8 +3168,6 @@ def main() -> None:
         selftest()
         return
 
-    if args.mode == "eod" and not args.from_date:
-        ap.error("--mode eod требует --from")
     args.till_date = args.till_date or args.from_date
     config = load_config(args.config)
     args.tables = [t.strip() for t in args.tables.split(",") if t.strip()]
@@ -3182,6 +3181,8 @@ def main() -> None:
     if args.diagnose_rvi:
         diagnose_rvi_path(client)
         return
+    if args.mode == "eod" and not args.from_date:
+        ap.error("--mode eod требует --from")
     if args.repair:
         if not args.repair_secids:
             ap.error("--repair требует --repair-secids SEC1,SEC2,...")

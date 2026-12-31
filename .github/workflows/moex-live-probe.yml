@@ -64,11 +64,11 @@ jobs:
       - name: Probe ISS endpoints (curl + JSON summary)
         run: |
           mkdir -p probe
-          python - <<'PY'
+          python -u - <<'PY'
           import json, os, ssl, urllib.request, urllib.error
           from pathlib import Path
-          _ctx = ssl.create_default_context(cafile=os.environ["MOEX_ISS_CA"]) \
-              if os.environ.get("MOEX_ISS_CA") else None
+          _ctx = (ssl.create_default_context(cafile=os.environ["MOEX_ISS_CA"])
+                  if os.environ.get("MOEX_ISS_CA") else None)
           base = "https://iss.moex.com/iss/"
           urls = {
               "engines": "engines.json",
@@ -113,25 +113,26 @@ jobs:
 
       - name: Diagnose RVI path
         run: |
-          python moex_ivs_collector.py --diagnose-rvi 2>&1 | tee probe/diagnose_rvi.log
+          python -u moex_ivs_collector.py --diagnose-rvi 2>&1 | tee probe/diagnose_rvi.log
         continue-on-error: true
 
       - name: EOD sample options/futures
         run: |
-          python moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
+          python -u moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
             --tables options,futures --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
         continue-on-error: true
 
       - name: EOD sample rate futures (KK/RR/RF)
         run: |
-          python moex_ivs_collector.py --mode eod --from "${EOD_DATE}" --till "${EOD_DATE}" \
+          python -u moex_ivs_collector.py --mode eod --from "${EOD_DATE}" --till "${EOD_DATE}" \
             --tables futures,rates_implied --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_rates_${EOD_DATE}.log"
         continue-on-error: true
 
       - name: Probe RR history depth by date
         continue-on-error: true
         run: |
-          python - <<'PY' 2>&1 | tee probe/rr_depth.log
+          python -u - <<'PY' 2>&1 | tee probe/rr_depth.log
+          import pandas as pd
           from moex_ivs_collector import ISSClient, collect_futures_history
           client = ISSClient()
           dates = ["2024-09-30", "2024-12-30", "2025-02-14", "2025-04-15", "2025-06-02",
@@ -153,7 +154,7 @@ jobs:
 
       - name: Summarize collected sample
         run: |
-          python - <<'PY'
+          python -u - <<'PY'
           from pathlib import Path
           import pandas as pd
           root = Path("data/raw")
@@ -177,7 +178,7 @@ jobs:
 
       - name: Build concise probe report
         run: |
-          python - <<'PY'
+          python -u - <<'PY'
           import json
           from pathlib import Path
           import pandas as pd
@@ -187,6 +188,14 @@ jobs:
           lines.append(f"Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
           lines.append(f"Branch: `${{ github.ref_name }}`  SHA: `${{ github.sha }}`")
           lines.append("")
+          lines.append("### Files")
+          for d in ("probe", "data/raw"):
+              p = Path(d)
+              if p.exists():
+                  for f in sorted(p.rglob("*")):
+                      if f.is_file():
+                          lines.append(f"- {f} ({f.stat().st_size} B)")
+              lines.append("")
 
           def trunc(x, n=700):
               t = str(x).replace(chr(10), " ")
@@ -229,6 +238,10 @@ jobs:
               sel = [x for x in txt if any(k in x for k in keys)]
               for x in sel[-90:]:
                   lines.append(f"`{trunc(x, 500)}`")
+              if len(txt) > len(sel):
+                  lines.append("  ... tail ...")
+                  for x in txt[-12:]:
+                      lines.append(f"`{trunc(x, 500)}`")
               lines.append("")
           lines.append("### run_report.csv")
           for rp in sorted(Path("data/raw").rglob("run_report.csv")):
