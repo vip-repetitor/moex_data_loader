@@ -958,6 +958,79 @@ def _futures_sanity(df: pd.DataFrame) -> pd.DataFrame:
     df["is_quote_suspicious"] = bad
     return df
 
+def collect_options_symbol_history(client: ISSClient, secid: str, d0: str, d1: str,
+                                   directory: pd.DataFrame, series_dir: pd.DataFrame,
+                                   config: dict) -> pd.DataFrame:
+    """Per-symbol история одного опциона (from/till) — только для добора (--repair).
+
+    Основной EOD-режим — date-запрос по всему рынку (репозиторий истории не фильтруется
+    по символу без необходимости); здесь тот же маппинг, но trade_date берётся из строки.
+    """
+    js = client.get_paginated(f"{OPTIONS_HISTORY_PATH}/{secid}", {"from": d0, "till": d1}, prefer=["history"])
+    if not js:
+        return pd.DataFrame(columns=OPTIONS_SCHEMA)
+    df = block_to_df(js, prefer=["history"])
+    if df.empty:
+        return pd.DataFrame(columns=OPTIONS_SCHEMA)
+    out = pd.DataFrame({"trade_date": df.get("TRADEDATE", ""), "secid": df.get("SECID", secid),
+                        "shortname": df.get("SHORTNAME", "")})
+    out["trade_date"] = out["trade_date"].astype(str).str[:10]
+    out["settle_price"] = col_num(df, "SETTLEPRICE", "SETTLEMENTPRICE", "SETTLEMENT")
+    out["volume_today"] = col_num(df, "VOLUME", "VOLTODAY")
+    out["num_trades"] = col_num(df, "NUMTRADES", "TRADES")
+    out["open_positions"] = col_num(df, "OPENPOSITION", "OPENPOSITIONS", "OPENINTEREST")
+    out["last_price"] = no_zero(col_num(df, "CLOSE", "LASTPRICE", "LAST"))
+    out["theor_price"] = col_num(df, "THEOR_PRICE", "THEORPRICE", "THEORYPRICE")
+    out["settle_price_day"] = col_num(df, "SETTLEPRICEDAY")
+    out["wap_price"] = col_num(df, "WAPRICE")
+    out["trade_value"] = col_num(df, "VALUE")
+    for c in ["best_bid", "best_ask", "last_trade_time", "iv_exchange",
+              "delta", "gamma", "vega", "theta", "underlying_settle_price"]:
+        out[c] = float("nan")
+    out["snapshot_time"] = out["trade_date"].astype(str) + " 18:30:00"
+    out["snapshot_basis"] = "repair_per_symbol_evening_clearing_settle"
+    out["snapshot_phase"] = "evening_clearing"
+    out["iv_mismatch_flag"] = False
+    out = _enrich_options(out, directory, series_dir, d1, config)
+    out["is_halted"] = out["settle_price"].isna()
+    return _finalize_options(out)
+
+
+def run_repair(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
+    """Добор пропущенных дней по конкретным SECID (per-symbol from/till -> партиции по датам).
+
+    IV здесь не пересчитывается: для полного дня с фьючерсами прогоните обычный EOD
+    за тот же диапазон; repair чинит только сырые options_snapshot.
+    """
+    out_dir = Path(args.out)
+    secids = [x.strip() for x in (args.repair_secids or "").split(",") if x.strip()]
+    opt_dir, _fut_dir, series_dir = _load_directories(client, config)
+    frames, report = [], []
+    for secid in secids:
+        try:
+            got = collect_options_symbol_history(client, secid, args.from_date, args.till_date,
+                                                 opt_dir, series_dir, config)
+        except Exception as e:  # noqa: BLE001
+            log.warning("repair %s: %s", secid, e)
+            report.append({"trade_date": "", "table": f"repair:{secid}", "rows": 0, "liquid_rows": 0,
+                           "status": "skipped", "reason": str(e)})
+            continue
+        log.info("repair %s: %d строк за [%s..%s]", secid, len(got), args.from_date, args.till_date)
+        frames.append(got)
+    if not frames:
+        _write_report(out_dir, report)
+        return
+    options = pd.concat(frames, ignore_index=True)
+    options = apply_liquidity_filters(options, config)
+    options = _finalize_options(options)
+    for ds, g in options.groupby("trade_date"):
+        group_and_save(g, out_dir, "options_snapshot", str(ds), "underlying_asset", True, args.force)
+        log_coverage("options_snapshot(repair)", str(ds), g)
+        _report_row(report, str(ds), "options_snapshot", g)
+    _write_report(out_dir, report)
+
+
+
 def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
                             config: dict, assetcode: str | None = None) -> pd.DataFrame:
     """EOD-срез фьючерсов: history/.../forts/securities?date= (тот же торговый день, что и опционы).
@@ -2190,6 +2263,11 @@ def selftest() -> None:
                 rows = [[d, "SiM5", 79900, 80100, 79800, 80050, 80000.0, 1000, 100000, 50, 80000.0, 79950.0, 80020.0, 0.0],
                         [d, "SiU5", 80400, 80600, 80300, 80550, 80500.0, 200, 30000, 10, 80500.0, 80400.0, 80600.0, 0.0]]
                 return {"history": {"columns": cols, "data": rows}}
+            if p.startswith(OPTIONS_HISTORY_PATH + "/"):
+                cols = ["TRADEDATE", "SECID", "SETTLEPRICE", "VOLUME", "OPENPOSITION", "NUMTRADES", "CLOSE"]
+                d0, d1 = params.get("from", "2025-06-02"), params.get("till", "2025-06-03")
+                rows = [[d0, "Si80000BF5", 120.0, 10, 100, 2, 118.0], [d1, "Si80000BF5", 130.0, 12, 110, 3, 128.0]]
+                return {"history": {"columns": cols, "data": rows}}
             if "index/securities/IMOEX" in p:
                 return {"history": {"columns": ["TRADEDATE", "CLOSE"], "data": [["2025-06-02", 3200.0]]}}
             return {}
@@ -2217,6 +2295,13 @@ def selftest() -> None:
         liq_files = list(root.glob("options_snapshot_liquid/date=2025-06-02/*/*.parquet"))
         assert liq_files and len(pd.concat([pd.read_parquet(p) for p in liq_files])) < len(opts_day)  # покрытие после фильтров < до
 
+
+    # --- repair per-symbol: две даты одним символом
+    _rep = collect_options_symbol_history(_FakeISS(), "Si80000BF5", "2025-06-02", "2025-06-03",
+                                          pd.DataFrame(), pd.DataFrame(), {})
+    assert list(_rep["trade_date"]) == ["2025-06-02", "2025-06-03"], _rep
+    assert _rep.iloc[0]["strike"] == 80000.0 and _rep.iloc[0]["callput"] == "CALL", _rep.iloc[0]
+
     print("selftest OK")
 
 
@@ -2235,6 +2320,8 @@ def main() -> None:
     ap.add_argument("--rvi-csv", default=None, help="CSV с колонками date,rvi_value (fallback для RVI)")
     ap.add_argument("--no-cbr", action="store_true", help="не ходить в SOAP Банка России за ставками")
     ap.add_argument("--no-iv", action="store_true", help="не считать iv_snapshot (Black-76)")
+    ap.add_argument("--repair", action="store_true", help="добор per-symbol истории (from/till) по --repair-secids")
+    ap.add_argument("--repair-secids", default=None, help="SECID через запятую для --repair")
     ap.add_argument("--force", action="store_true", help="совместимость: партиции и так перезаписываются атомарно")
     ap.add_argument("--selftest", action="store_true", help="офлайн-проверка парсеров и фильтров")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -2259,7 +2346,11 @@ def main() -> None:
         ctx = ssl.create_default_context(cafile=ca_bundle)
         client_kwargs["ssl_context"] = ctx
     client = ISSClient(**client_kwargs)
-    if args.mode == "live":
+    if args.repair:
+        if not args.repair_secids:
+            ap.error("--repair требует --repair-secids SEC1,SEC2,...")
+        run_repair(client, args, config)
+    elif args.mode == "live":
         run_live(client, args, config)
     else:
         run_eod(client, args, config)
