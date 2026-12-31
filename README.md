@@ -20,6 +20,30 @@ python moex_ivs_collector.py --repair --repair-secids Si80000BF5,Si85000BR5 \
     --from 2025-06-02 --till 2025-06-30
 ```
 
+## Подключение к ISS: TLS-корень Минцифры (обязательно вне RU trust store)
+
+С 2026 года `iss.moex.com` подписан цепочкой Russian Trusted Root CA / Sub CA (НУЦ Минцифры) —
+биржа прямо предупреждает, что зарубежные CA начали отзывать её TLS-сертификаты и сервисы
+переносятся на российские сертификаты (страница Госуслуг `gosuslugi.ru/crt`). Этого корня нет
+в стандартном Mozilla trust store (Ubuntu/GitHub Actions/macOS), поэтому «из коробки» запросы
+падают с `CERTIFICATE_VERIFY_FAILED: self-signed certificate in certificate chain` — это
+подтвердилось живым probe-прогоном на GitHub Actions. Проверка TLS при этом **не отключается**:
+правильный путь — добавить официальный корень в bundle. Коллектор подхватывает его из переменной
+`MOEX_ISS_CA` (и в `main()`, и в `ISSClient` напрямую):
+
+```bash
+curl -fsSL -o russian_trusted_root_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
+curl -fsSL -o russian_trusted_sub_ca_pem.crt   https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt
+# отпечаток корня (SHA-256) должен быть D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31
+openssl x509 -in russian_trusted_root_ca_pem.crt -noout -fingerprint -sha256
+cat /etc/ssl/certs/ca-certificates.crt russian_trusted_root_ca_pem.crt russian_trusted_sub_ca_pem.crt > moex_ca_bundle.pem
+MOEX_ISS_CA=$PWD/moex_ca_bundle.pem python moex_ivs_collector.py --mode eod --from 2025-06-02 --till 2025-06-30
+```
+
+На Windows системное хранилище обычно уже содержит корень Минцифры; если нет — тот же PEM можно
+передать через `MOEX_ISS_CA` (контекст строится только для ISS). Workflow `moex-live-probe`
+делает ровно этот шаг перед всеми запросами.
+
 ## Подтверждённые эндпоинты и фактические колонки
 
 > `[П]` — подтверждено (docshub/ISS reference, OpenAPI option-calc, публичный клиент MOEX Options

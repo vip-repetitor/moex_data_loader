@@ -31,6 +31,7 @@ import math
 import logging
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -274,6 +275,17 @@ class ISSClient:
     retries: int = MAX_RETRIES
     ssl_context: Any = None        # напр. из MOEX_ISS_CA (российский корневой CA, см. README)
     _last_call: float = field(default=0.0, repr=False)
+
+    def __post_init__(self) -> None:
+        """iss.moex.com подписан Russian Trusted Root CA (Минцифры): без этого корня в trust store
+        каждый запрос падает CERTIFICATE_VERIFY_FAILED. Если MOEX_ISS_CA задан и контекст явно не
+        передан — строим его из bundle (системные корни + российский корень; проверка TLS включена)."""
+        if self.ssl_context is None and os.environ.get("MOEX_ISS_CA"):
+            try:
+                self.ssl_context = ssl.create_default_context(cafile=os.environ["MOEX_ISS_CA"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("MOEX_ISS_CA=%s не загрузился (%s) — иду с системным trust store", os.environ["MOEX_ISS_CA"], e)
+                self.ssl_context = None
 
     def _throttle(self) -> None:
         now = time.monotonic()
