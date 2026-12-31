@@ -271,7 +271,7 @@ RATES_IMPLIED_SCHEMA = ["trade_date", "secid", "shortname", "instrument_type", "
 class ISSClient:
     base_url: str = ISS_BASE
     min_interval: float = MIN_INTERVAL_S
-    timeout: int = 30
+    timeout: int = 45
     retries: int = MAX_RETRIES
     ssl_context: Any = None        # напр. из MOEX_ISS_CA (российский корневой CA, см. README)
     _last_call: float = field(default=0.0, repr=False)
@@ -396,6 +396,9 @@ class ISSClient:
                 js = self.get_json(path, params, retries=2)
             except Exception as e:  # noqa: BLE001 — перебор кандидатов по определению шумный
                 log.info("endpoint %s: недоступен (%s)", path, e)
+                continue
+            if not isinstance(js, dict):
+                log.info("endpoint %s: не-dict ответ (%s)", path, type(js).__name__)
                 continue
             blocks = {k: v for k, v in js.items()
                       if isinstance(v, dict) and "columns" in v and v.get("data")}
@@ -618,6 +621,8 @@ def era_of(d: str, config: dict) -> str:
 # ---------------------------------------------------------------- конверсия блоков ISS -> DataFrame
 def block_to_df(iss_json: dict, prefer: list[str] | None = None) -> pd.DataFrame:
     """Первый непустой блок (или из prefer) -> DataFrame с колонками ISS."""
+    if not isinstance(iss_json, dict):
+        return pd.DataFrame()   # extended-ответы ISS иногда приходят list'ом [{charsetinfo}, {...}]
     if prefer:
         for name in prefer:
             if name in iss_json and iss_json[name].get("data"):
@@ -2461,7 +2466,7 @@ def save_partition(df: pd.DataFrame, out_dir: Path, table: str, d: str,
     """
     if df is None or df.empty:
         return None
-    parts = [out_dir / table, f"date={d}"]
+    parts = [table, f"date={d}"]
     if asset:
         parts.append(f"{asset}")
     ext = "parquet" if HAS_PA else "csv"

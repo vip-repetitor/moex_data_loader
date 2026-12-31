@@ -127,7 +127,7 @@ jobs:
       - name: EOD sample options/futures
         run: |
           timeout 900 python -u moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
-            --tables options,futures --no-iv --no-cbr --assets Si,RI,Eu,BR --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
+            --tables options,futures --no-cbr --assets Si,RI,Eu,BR --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
         continue-on-error: true
 
       - name: EOD sample rate futures (KK/RR/RF)
@@ -139,7 +139,7 @@ jobs:
       - name: Probe RR history depth by date
         continue-on-error: true
         run: |
-          timeout 600 python -u - <<'PY' 2>&1 | tee probe/rr_depth.log
+          timeout 1200 python -u - <<'PY' 2>&1 | tee probe/rr_depth.log
           import pandas as pd
           from moex_ivs_collector import ISSClient, collect_futures_history
           client = ISSClient()
@@ -268,11 +268,13 @@ jobs:
                   except Exception as e:
                       lines.append(f"- {f}: PARQUET ERROR {e!r}"); continue
                   lines.append(f"- {f}: {len(df)} rows; columns={list(df.columns)}")
-                  cc = [c for c in cols if c in df.columns]
+                  cc = [c for c in cols if c in df.columns] or list(df.columns)[:8]
                   if cc and len(df):
                       lines.append("```")
                       lines.append(df[cc].head(n).to_string(index=False))
                       lines.append("```")
+          show("iv_snapshot/date=*/*/*.parquet",
+               ["secid", "underlying_asset", "iv_own", "iv_exchange", "iv_diff", "iv_mismatch_flag", "is_liquid"])
           show("rates_implied/date=*/*.parquet",
                ["secid", "instrument_type", "underlying_asset", "settle_price", "volume_today", "open_positions",
                 "implied_rate", "implied_ruonia_fwd_pct", "ruonia_fwd_crosscheck_flag", "spread_implied_vs_current",

@@ -49,25 +49,29 @@ MOEX_ISS_CA=$PWD/moex_ca_bundle.pem python moex_ivs_collector.py --mode eod --fr
 > `[П]` — подтверждено (docshub/ISS reference, OpenAPI option-calc, публичный клиент MOEX Options
 > Calculator API) или тестом в `--selftest`. `[К]` — кандидат (непроверенный); `[В]` — проверено
 > внешней верификацией заказчика от 31.12.2026 (live-колонки, `SETTLEPRICEDAY`, усечённость досок,
-> шаблон RVI). `[О]` — официальный SOAP ЦБ. В песочнице сетевой доступ к ISS отсутствует —
-> живое подтверждение `[В]` на первом прогоне обязательно (см. «Непроверено»).
+> шаблон RVI). `[О]` — официальный SOAP ЦБ. `[Ж]` — подтверждено живым прогоном GitHub Actions
+> 31.12.2026 (workflow `moex-live-probe`, отчёт комментарием в PR): прямой egress из песочницы
+> к ISS/CBR закрыт (TLS-обрыв), живой канал сбора — GitHub Actions с российским корневым CA
+> (раздел про TLS выше). Известные нюансы канала: iss.moex.com подписан Russian Trusted Root CA
+> Минцифры (без `MOEX_ISS_CA` запросы падают `CERTIFICATE_VERIFY_FAILED`); без расширения `.json`
+> ISS отдаёт HTML вместо JSON; с раннеров бывают таймауты (ретраи/бэкофф в клиенте).
 
 | Путь (относительно `https://iss.moex.com/iss/`) | Источник | Фактические колонки |
 |---|---|---|
-| `history/engines/futures/markets/options/securities?date=YYYY-MM-DD(&assetcode=…)&start=` | `[П]` EOD основной: одним запросом по дате пагинацией | `TRADEDATE, SECID, OPEN, HIGH, LOW, CLOSE, VALUE, VOLUME, OPENPOSITION, OPENPOSITIONVALUE, SETTLEPRICE, WAPRICE, SETTLEPRICEDAY, NUMTRADES`; bid/ask и IV/грек в истории нет `[О]` |
+| `history/engines/futures/markets/options/securities?date=YYYY-MM-DD(&assetcode=…)&start=` | `[П][Ж]` EOD основной: одним запросом по дате пагинацией (живой EOD 2025-06-02: Si 1402 строки, BR 828; Eu — таймаут раннера после 5 ретраев) | `TRADEDATE, SECID, OPEN, HIGH, LOW, CLOSE, VALUE, VOLUME, OPENPOSITION, OPENPOSITIONVALUE, SETTLEPRICE, WAPRICE, SETTLEPRICEDAY, NUMTRADES`; bid/ask и IV/грек в истории нет `[О]` |
 | `history/engines/futures/markets/options/securities/{secid}?from=&till=` | обычная история ISS | только `--repair` (добор) |
-| `history/engines/futures/markets/forts/securities?date=…` | `[П][В]` | `SETTLEPRICE, SETTLEPRICE_RUB, HIGHBID, LOWOFFER, SWAPRATE, LASTTRADEDATE, NUMTRADES, VOLUME, VALUE, OPENPOSITION` |
+| `history/engines/futures/markets/forts/securities?date=…` | `[П][В][Ж]` (842 строки на 2026-10-01 живым прогоном; точные имена санити-колонок `SETTLEPRICE_RUB/HIGHBID/LOWOFFER/SWAPRATE/LASTTRADEDATE` — сверить в sample-партициях следующего прогона) | `SETTLEPRICE, SETTLEPRICE_RUB, HIGHBID, LOWOFFER, SWAPRATE, LASTTRADEDATE, NUMTRADES, VOLUME, VALUE, OPENPOSITION` |
 | `engines/futures/markets/options/boards/ROPD/securities.json?iss.only=securities,marketdata&iss.json=extended` + пагинация | `[В]` live-колонки (не менять) | securities: `SECID, SHORTNAME, OPTIONTYPE, STRIKE, CENTRALSTRIKE, LASTTRADEDATE, ASSETCODE, UNDERLYINGASSET, UNDERLYINGTYPE, UNDERLYINGSETTLEPRICE, SETTLEPRICE_CLR`; marketdata: `BID, OFFER, LAST, VOLTODAY, OPENPOSITION, NUMTRADES` |
 | `statistics/engines/futures/markets/options/assets/{asset}/optionboard` | `[В]` доска статистики | ближайшие серии, **с OI, без bid/offer/last**; точный набор колонок фиксируем в DEBUG-логе |
 | `apps/option-calc/v1/assets/{asset}/optionseries/{series}/optionboard` | `[П]` Options Calculator API (OpenAPI) | любая серия, `call/put: {secid, strike, bid, offer, last, delta, gamma, vega, theta, theorprice, theorprice_rub, volatility(%)}`; **без OI** |
 | `history/engines/stock/markets/index/securities/{SECID}?from=&till=` (IMOEX, поиск по `NAME=INDEX`) | `[П]` | `TRADEDATE, CLOSE, …` |
-| RVI: шаблон `[В]` — см. «Подтверждение RVI» ниже | `[В]`/`[К]` | кандидаты в `RVI_PATHS` |
+| RVI: `history/engines/stock/markets/index/securities/RVI` — см. «Подтверждение RVI» ниже | `[В][Ж]` | подтверждён живым diagnose 31.12.2026 (блоки `history`, `history.cursor`); description отдаёт ключи `SECID/SHORTNAME/NAME/CALCMODE/…` |
 | `engines/futures/markets/options/securities/{secid}` (справочник) | `[П]` | `SECID, OPTIONTYPE, STRIKE, ASSETCODE, UNDERLYINGASSET, UNDERLYINGTYPE` (канонизация RTS→RI, CNY→CR, GOLD→GD, SBRF→SR, GAZR→GZ) |
 | `engines/futures/markets/forts/securities/{secid}` (справочник) | `[П]` | `SECID, SHORTNAME, ASSETCODE, LASTTRADEDATE` |
 | `engines/futures/markets/options/series.json` (справочник серий) model `[П]` | `SERIES_CODE, SERIES_TYPE, ASSET, EXPIRING_DATE, …` → `series_type` |
 | `DailyInfo.asmx` SOAP `KeyRate(d1,d2)` / `Ruonia(d1,d2)` | `[О]` | `<KR><DateMet/><Rate/></KR>`; `<ro><DateMet/><ruo/></ro>` — ставки в процентах |
 | `cbr.ru/hd_base/ruonia/` и `cbr.ru/hd_base/keyrate/` | `[О]` реализованные ставки ЦБ | экспорт истории RUONIA (ставка/объём/индекс) и истории ключевой ставки; точный CSV-формат подтвердить на первом живом прогоне |
-| `history/.../forts/securities?date=` (фильтр rates_implied) | `[П][В]` | те же колонки futures_snapshot; производная таблица выбирает SECID `KK*` / `RR*` (RUON) / `RF*` |
+| `history/.../forts/securities?date=` (фильтр rates_implied) | `[П][В][Ж]` | те же колонки futures_snapshot; производная таблица выбирает SECID `KK*` / `RR*` (RUON) / `RF*` (живой `rates_implied` на 2026-10-01: 6 строк, 4 ликвидных) |
 
 Live-доски merged в `_merge_live_boards`: **marketdata** — BID/OFFER/LAST/volume;
 **statistics optionboard** — OI ближайших серий; **option-calc** — греки, IV, theorprice,
@@ -84,8 +88,10 @@ Live-доски merged в `_merge_live_boards`: **marketdata** — BID/OFFER/LAS
 
 ## Подтверждение RVI на первом живом прогоне
 
-Публичного подтверждённого готового пути нет (grep по RVI/`option_on_spot` дал 0 совпадений;
-история с 2014 подтверждена независимой выгрузкой). Процедура из верификации заказчика:
+Рабочий путь подтверждён живым diagnose 31.12.2026: `history/engines/stock/markets/index/securities/RVI`
+отвечает блоками `history` + `history.cursor` — он и стоит первым в `RVI_PATHS`. До этого публичного
+подтверждённого пути не было (история с 2014 подтверждена независимой выгрузкой); процедура ниже —
+та, которой путь был найден, и пригодится для эпох/доскок:
 
 ```bash
 python moex_ivs_collector.py --diagnose-rvi
@@ -171,9 +177,13 @@ RUONIA — публичная история Банка России (`cbr.ru/hd
 истории не дают, в `rates_implied` они помечены эпохами `keyrate_live` / `ruonia_index_live`, и в
 conditions нельзя закладывать признаки, требующие их постоянного покрытия. У RR (RUON) серии есть как
 минимум с 2024 (RUON-9.24), но торги прерывались и возобновились 26.06.2025: до возобновления эпоха
-`ruonia_average_pre_resumption`, после — `ruonia_average_post_resumption`. Точную границу разрыва
-(последнюю живую дату перед остановкой) подтверждаем живым сканом ISS history по годам (шаг
-`Probe RR history depth` в live-probe workflow); разрыв размечаем эпохой, а не «дырой» для добора.
+`ruonia_average_pre_resumption`, после — `ruonia_average_post_resumption`. Живой скан ISS history
+(31.12.2026, шаг `Probe RR history depth`): 12 серий RR на всех пробных датах 2024-09-30 …
+2025-10-01 включительно, включая 24.06.2025 и 26.06.2025, — перерыва перед возобновлением пробы
+не показали (цены справочные: на дату все 12 серий ≈ `100 − RUONIA`, объёмов нет). При этом на
+2026-10-01 серий RR нет вовсе (0 при 842 инструментах дня) — середину 2026 проверяем следующим
+прогоном (2026-06-15). Границу эпох пока держим по дате возобновления 26.06.2025; разрыв размечаем
+эпохой, а не «дырой» для добора.
 
 Обязательные поля/флаги: `is_liquid` по объёму/OI/сделкам (конфиг `rates_implied`, инструменты
 молодые и тонкие), `days_to_expiration`, `dte_to_meeting`. Календарь плановых заседаний ЦБ лежит
@@ -186,9 +196,13 @@ conditions нельзя закладывать признаки, требующ�
 ставка, RUON минус текущая RUONIA — факт берётся только из `rates`); `days_to_expiration`;
 для RF дополнительно `index_value`, `prev_settle_price`, `index_change`, `index_return_pct`.
 
-Индекс KEYRATE через ISS (шаблон как RVI) в обучающий период **не** тянем: расчёт индекса только
-с 24.08.2026, для ожиданий достаточно фьючерсов KK. Путь индекса при необходимости проверить
-на первом живом прогоне отдельной процедурой, как RVI.
+Индекс KEYRATE через ISS в обучающий период **не** тянем: расчёт индекса только с 24.08.2026,
+для ожиданий достаточно фьючерсов KK. Факт существования подтверждён живым поиском 31.12.2026:
+`securities?q=KEYRATE` → `KEYRATE` (`stock_index_ot`, доска `RTSI`, «Индекс МосБиржи ключевой
+ставки»); там же KK-контракты `KKG7` (KEYRATE-2.27 — экспирация в февральское заседание 2027),
+`KKH7` (3.27) и спреды `KK*KK*`. Истёкшие KKZ6/RFZ6 в текущем справочнике уже отсутствуют
+(свежий поиск по точному коду пуст) — для истории работает `date=`-режим. Историю самого индекса
+KEYRATE (шаблон как у RVI) при необходимости проверяем отдельной процедурой, в обучение не берём.
 
 ## Надёжность (как в ТЗ)
 
@@ -206,13 +220,14 @@ conditions нельзя закладывать признаки, требующ�
   на машине с сетью (в песочнице egress к ISS закрыт: `curl` даёт HTTP 000).
 - Формат статистики optionboard (точный состав колонок — в DEBUG-логе) и устойчивость option-calc
   к частичным отказам (форум MOEX фиксировал 503 в декабре 2026).
-- Путь истории RVI — процедурой `--diagnose-rvi` выше.
+- Путь истории RVI — **подтверждён** живым diagnose 31.12.2026 (см. раздел RVI).
 - Что подразумевается под «разумной» санити is_quote_suspicious для ликвидных фьючерсов (e.g. settle
   внутри коридора — норма; выход наружу — флаг).
 - SOAP ЦБ живьём ещё не вызывался; точный формат CSV-экспорта CBR (RUONIA/ключевая ставка)
   подтвердить на первом живом прогоне и сверить первое/последнее значение с API.
 - Процентные фьючерсы в ISS history: фактический набор SECID/колонок `KK*`/`RR*`/`RF*`
   (особенно соответствие RUON ↔ `RR*`) и даты экспирации KK относительно календаря заседаний.
-- Глубина RR (RUON): живые периоды обращения и точную дату остановки перед возобновлением
-  26.06.2025 подтвердить сканом ISS history по годам (`Probe RR history depth` в live-probe).
+- Глубина RR (RUON): скан 31.12.2026 дал 12 серий на 2024-09-30…2025-10-01 без видимого перерыва
+  и 0 серий на 2026-10-01; уточнить середину 2026 (2026-06-15 уже в списке следующего прогона) и,
+  если серии исчезли именно к осени 2026, границу эпох пересчитать по факту.
 - Календарь заседаний ЦБ: в YAML/коде пока 2026–2027; пополнять по годам с `cbr.ru/dkp/cal_mp/`.
