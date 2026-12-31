@@ -111,6 +111,29 @@ jobs:
             --tables futures,rates_implied --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_rates_${EOD_DATE}.log"
         continue-on-error: true
 
+      - name: Probe RR history depth by date
+        continue-on-error: true
+        run: |
+          python - <<'PY' 2>&1 | tee probe/rr_depth.log
+          from moex_ivs_collector import ISSClient, collect_futures_history
+          client = ISSClient()
+          dates = ["2024-09-30", "2024-12-30", "2025-02-14", "2025-04-15", "2025-06-02",
+                   "2025-06-24", "2025-06-26", "2025-06-27", "2025-07-15", "2025-10-01", "2026-10-01"]
+          for d in dates:
+              try:
+                  df = collect_futures_history(client, d, None, {})
+                  if df is None or df.empty:
+                      print(f"RR_DEPTH {d}: total=0 rr=0")
+                      continue
+                  rr = df[df["secid"].astype(str).str.upper().str.startswith("RR")]
+                  items = [(str(r.secid), float(r.settle_price) if pd.notna(r.settle_price) else None,
+                            int(r.volume_today) if pd.notna(r.volume_today) else None)
+                           for r in rr.itertuples(index=False)] if not rr.empty else []
+                  print(f"RR_DEPTH {d}: total={len(df)} rr={len(rr)} items={items[:14]}", flush=True)
+              except Exception as e:
+                  print(f"RR_DEPTH {d}: FAILED {e!r}", flush=True)
+          PY
+
       - name: Summarize collected sample
         run: |
           python - <<'PY'
@@ -179,7 +202,7 @@ jobs:
                   lines.append(f"- list: {len(data)} items; first=`{trunc(data[0] if data else None, 400)}`")
               lines.append("")
           lines.append("### Collector log highlights")
-          keys = ("WARNING", "ERROR", "пуст", "строк", "rates_implied", "options_snapshot", "futures_snapshot", "endpoint", "RVI", "справочники")
+          keys = ("WARNING", "ERROR", "пуст", "строк", "rates_implied", "options_snapshot", "futures_snapshot", "endpoint", "RVI", "справочники", "RR_DEPTH")
           for lf in sorted(Path("probe").glob("*.log")):
               lines.append(f"#### {lf.name}")
               try:
@@ -214,8 +237,8 @@ jobs:
                       lines.append("```")
           show("rates_implied/date=*/*.parquet",
                ["secid", "instrument_type", "underlying_asset", "settle_price", "volume_today", "open_positions",
-                "implied_rate", "spread_implied_vs_current", "days_to_expiration", "dte_to_meeting", "is_liquid",
-                "index_change", "expiration_date"])
+                "implied_rate", "implied_ruonia_fwd_pct", "ruonia_fwd_crosscheck_flag", "spread_implied_vs_current",
+                "days_to_expiration", "dte_to_meeting", "is_liquid", "index_change", "expiration_date", "history_epoch"])
           show("futures_snapshot/date=*/*/*.parquet",
                ["secid", "shortname", "underlying_asset", "settle_price", "volume_today", "open_positions",
                 "num_trades", "expiration_date", "last_trade_date"], n=15)

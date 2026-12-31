@@ -146,6 +146,13 @@ RATE_FUTURE_UNDERLYING = {"keyrate": "KEYRATE", "ruonia_average": "RUON", "ruoni
 RATE_FUTURE_TYPE = {"keyrate": "keyrate_futures", "ruonia_average": "ruonia_average_futures",
                     "ruonia_index": "ruonia_index_futures"}
 RATE_FUTURE_ORDER = {"keyrate": 0, "ruonia_average": 1, "ruonia_index": 2}
+# Глубина истории семейств (верификация внешнего канала 31.12.2026):
+# KK торгуется с 29.09.2026, RF — с 19.05.2026: на обучающий период истории не дают.
+# RR (RUON) существует как минимум с 2024, но торги прерывались и возобновились 26.06.2025;
+# точную последнюю дату перед разрывом подтвердить живым сканом ISS history по годам.
+KEYRATE_LIVE_FROM = date(2026, 9, 29)
+RUONIA_INDEX_LIVE_FROM = date(2026, 5, 19)
+RUONIA_AVERAGE_RESUMED_DATE = date(2025, 6, 26)
 # Краткий код опциона FORTS: {префикс}{страйк}[K]{буква месяца A-X}{год-цифра}[недельная A-E][_YYYY]
 OPT_FORTS_RE = re.compile(r"^([A-Za-z]+?)(\d+(?:[.,]\d+)?)([ABC])?([A-X])(\d)([A-E])?(?:_(\d{4}))?$")
 # «Длинный» код (SHORTNAME премиальных/маржируемых): {БА}{P|M}{DDMMYY}{C|P}{E|A}{страйк}
@@ -247,11 +254,14 @@ FUTURES_SCHEMA = ["trade_date", "secid", "shortname", "best_bid", "best_ask", "l
 RATES_IMPLIED_SCHEMA = ["trade_date", "secid", "shortname", "instrument_type", "underlying_asset",
                         "short_code_prefix", "settle_price", "volume_today", "num_trades",
                         "open_positions", "expiration_date", "last_trade_date",
-                        "implied_rate", "current_key_rate", "current_ruonia",
+                        "implied_rate", "implied_ruonia_fwd_pct", "fwd_period_start", "fwd_period_end",
+                        "days_between", "ruonia_fwd_rr_avg", "ruonia_fwd_diff_pp", "ruonia_fwd_crosscheck_flag",
+                        "current_key_rate", "current_ruonia",
                         "spread_implied_vs_current", "days_to_expiration",
                         "next_meeting_date", "target_meeting_date", "dte_to_meeting",
                         "dte_to_next_meeting", "index_value", "prev_settle_price",
-                        "index_change", "index_return_pct", "is_liquid", "is_quote_suspicious",
+                        "index_change", "index_return_pct", "series_rank", "settle_change",
+                        "implied_rate_change", "history_epoch", "is_liquid", "is_quote_suspicious",
                         "snapshot_time", "snapshot_basis", "snapshot_phase", "era", "source_path"]
 
 
@@ -1426,8 +1436,29 @@ def _rates_implied_cfg(config: dict | None) -> dict:
     cfg.update((config or {}).get("rates_implied") or {})   # верхний уровень конфига приоритетнее
     defaults = {"min_volume": 1, "min_open_interest": 1, "min_num_trades": 1,
                 "max_contracts_keyrate": 2, "max_contracts_ruonia_average": 12,
-                "max_contracts_ruonia_index": 4}
+                "max_contracts_ruonia_index": 4, "ruonia_fwd_tolerance_pp": 2.0}
     return {**defaults, **cfg}
+
+
+def rate_future_epoch(family: str, trade_date: Any) -> str:
+    """Эпоха истории семейства по глубине листинга (не смешивать эпохи в условиях).
+
+    KK/RF до стартовых дат торгов не существуют — строки там только синтетика/ошибка источника.
+    RR: граница возобновления торгов 26.06.2025; разрыв перед ней размечается отсутствием строк
+    и сменой эпохи, а не добором «дыры». Точную дату остановки подтвердить живым ISS-сканом RR.
+    """
+    try:
+        d = trade_date if isinstance(trade_date, date) and not isinstance(trade_date, datetime) else pd.to_datetime(trade_date).date()
+    except Exception:
+        return f"{family}_unknown"
+    if family == "keyrate":
+        return "keyrate_live" if d >= KEYRATE_LIVE_FROM else "keyrate_pre_live"
+    if family == "ruonia_index":
+        return "ruonia_index_live" if d >= RUONIA_INDEX_LIVE_FROM else "ruonia_index_pre_live"
+    if family == "ruonia_average":
+        return "ruonia_average_post_resumption" if d >= RUONIA_AVERAGE_RESUMED_DATE else "ruonia_average_pre_resumption"
+    return f"{family}_unknown"
+
 
 
 def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None = None,
@@ -1438,9 +1469,16 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
     Фильтр по коротким кодам SECID: KK (KEYRATE), RR/RUON (средняя RUONIA), RF (индекс RUONIA) —
     без обхода по инструментам; сам срез фьючерсов уже собран историей forts ?date=.
     Формулы (% годовых): KK implied_rate=SETTLEPRICE; RUON implied_rate=100-SETTLEPRICE;
-    RF — цена есть ожидаемый индекс на экспирацию, прямой ставки НЕ инвертируем (implied_rate=NaN),
-    производный признак — index_change/index_return_pct к предыдущему торговому дню того же SECID.
+    RF — цена есть ожидаемый индекс на экспирацию, прямой ставки НЕ инвертируем (implied_rate=NaN);
+    производные: index_change/index_return_pct к предыдущему торговому дню того же SECID и
+    форвардная RUONIA из соседней пары RF: ((RF_next/RF_prev)**(365/days_between)-1)*100,
+    где days_between — календарные дни между датами исполнения серий (даты — первые торговые дни
+    из справочника). Кросс-чек: квартальная RF-форвардная против среднего RR на перекрытии
+    (ruonia_fwd_crosscheck_flag при |diff| > ruonia_fwd_tolerance_pp, по умолчанию 2 п.п.).
     spread_implied_vs_current: KK минус текущая ключевая ЦБ, RUON минус текущая RUONIA (факт rates).
+    Ролловеры: SECID хранится в каждой строке; settle_change/implied_rate_change считаются только
+    внутри той же серии к предыдущему торговому дню. Ряды разных серий подряд не склеивать —
+    между сериями сравнивать только в один календарный день (series_rank — срез, не идентификатор).
     """
     empty = pd.DataFrame(columns=RATES_IMPLIED_SCHEMA)
     if futures is None or futures.empty or "secid" not in futures.columns:
@@ -1489,7 +1527,37 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
                                  x["_exp_d"] or date.max, x["_secid"].upper()))
     selected: list[dict] = []
     for fam in ("keyrate", "ruonia_average", "ruonia_index"):
-        selected += [x for x in raw_rows if x["_family"] == fam][:max(limits.get(fam, 0), 0)]
+        fam_items = [x for x in raw_rows if x["_family"] == fam][:max(limits.get(fam, 0), 0)]
+        for rank, x in enumerate(fam_items):
+            x["_series_rank"] = rank      # ранг внутри среза дня; идентификатор серии — только SECID
+        selected += fam_items
+
+    def _settle_of(item: dict) -> float:
+        v = item["_row"].get("settle_price")
+        return float(v) if pd.notna(v) else float("nan")
+
+    # Форвардная RUONIA из соседних RF-серий: интервал [exp(prev), exp(next)] пишем на строку prev.
+    rf_fwd: dict[str, dict] = {}
+    rf_items = [x for x in selected if x["_family"] == "ruonia_index"]
+    rr_implied = [(x["_exp_d"], 100.0 - _settle_of(x)) for x in selected
+                  if x["_family"] == "ruonia_average" and x["_exp_d"] is not None and pd.notna(_settle_of(x))]
+    tol_pp = float(cfg.get("ruonia_fwd_tolerance_pp") or 2.0)
+    for a, b in zip(rf_items, rf_items[1:]):
+        if a["_exp_d"] is None or b["_exp_d"] is None:
+            continue
+        days_between = (b["_exp_d"] - a["_exp_d"]).days
+        sa, sb = _settle_of(a), _settle_of(b)
+        fwd = float(((sb / sa) ** (365.0 / days_between) - 1.0) * 100.0) \
+            if days_between > 0 and pd.notna(sa) and pd.notna(sb) and sa > 0 and sb > 0 else float("nan")
+        overlap = [imp for exp_d, imp in rr_implied if a["_exp_d"] < exp_d <= b["_exp_d"]]
+        rr_avg = float(sum(overlap) / len(overlap)) if overlap else float("nan")
+        diff = fwd - rr_avg if pd.notna(fwd) and pd.notna(rr_avg) else float("nan")
+        rf_fwd[a["_secid"].upper()] = {
+            "implied_ruonia_fwd_pct": fwd, "fwd_period_start": a["_exp_d"].isoformat(),
+            "fwd_period_end": b["_exp_d"].isoformat(), "days_between": float(days_between),
+            "ruonia_fwd_rr_avg": rr_avg, "ruonia_fwd_diff_pp": diff,
+            "ruonia_fwd_crosscheck_flag": bool(pd.notna(diff) and abs(diff) > tol_pp),
+        }
 
     out_rows: list[dict] = []
     for item in selected:
@@ -1516,10 +1584,20 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
             target_meeting = exp_d      # KK экспирируется в плановую дату заседания
         else:
             target_meeting = next_meeting
-        prev_settle = float(prev.get(secid.upper())) if fam == "ruonia_index" and pd.notna(prev.get(secid.upper())) else float("nan")
-        index_change = settle - prev_settle if pd.notna(settle) and pd.notna(prev_settle) else float("nan")
+        prev_raw = prev.get(secid.upper())
+        prev_settle = float(prev_raw) if pd.notna(prev_raw) else float("nan")
+        settle_change = settle - prev_settle if pd.notna(settle) and pd.notna(prev_settle) else float("nan")
+        if fam == "keyrate":
+            implied_prev = prev_settle
+        elif fam == "ruonia_average":
+            implied_prev = 100.0 - prev_settle if pd.notna(prev_settle) else float("nan")
+        else:
+            implied_prev = float("nan")
+        implied_change = implied - implied_prev if pd.notna(implied) and pd.notna(implied_prev) else float("nan")
+        index_change = settle_change if fam == "ruonia_index" else float("nan")
         index_return = (settle / prev_settle - 1.0) * 100.0 \
-            if pd.notna(settle) and pd.notna(prev_settle) and prev_settle > 0 else float("nan")
+            if fam == "ruonia_index" and pd.notna(settle) and pd.notna(prev_settle) and prev_settle > 0 else float("nan")
+        fwd = rf_fwd.get(secid.upper(), {}) if fam == "ruonia_index" else {}
         out_rows.append({
             "trade_date": trade_d.isoformat(), "secid": secid,
             "shortname": r.get("shortname") if pd.notna(r.get("shortname")) else "",
@@ -1528,7 +1606,14 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
             "settle_price": settle, "volume_today": volume, "num_trades": ntrades, "open_positions": oi,
             "expiration_date": exp_d.isoformat() if exp_d else "",
             "last_trade_date": str(r.get("last_trade_date"))[:10] if pd.notna(r.get("last_trade_date")) else "",
-            "implied_rate": implied, "current_key_rate": current_key, "current_ruonia": current_ruonia,
+            "implied_rate": implied,
+            "implied_ruonia_fwd_pct": fwd.get("implied_ruonia_fwd_pct", float("nan")),
+            "fwd_period_start": fwd.get("fwd_period_start", ""), "fwd_period_end": fwd.get("fwd_period_end", ""),
+            "days_between": fwd.get("days_between", float("nan")),
+            "ruonia_fwd_rr_avg": fwd.get("ruonia_fwd_rr_avg", float("nan")),
+            "ruonia_fwd_diff_pp": fwd.get("ruonia_fwd_diff_pp", float("nan")),
+            "ruonia_fwd_crosscheck_flag": bool(fwd.get("ruonia_fwd_crosscheck_flag", False)),
+            "current_key_rate": current_key, "current_ruonia": current_ruonia,
             "spread_implied_vs_current": spread,
             "days_to_expiration": float((exp_d - trade_d).days) if exp_d else float("nan"),
             "next_meeting_date": next_meeting.isoformat() if next_meeting else "",
@@ -1537,6 +1622,8 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
             "dte_to_next_meeting": float((next_meeting - trade_d).days) if next_meeting else float("nan"),
             "index_value": settle if fam == "ruonia_index" else float("nan"),
             "prev_settle_price": prev_settle, "index_change": index_change, "index_return_pct": index_return,
+            "series_rank": int(item.get("_series_rank", 0)), "settle_change": settle_change,
+            "implied_rate_change": implied_change, "history_epoch": rate_future_epoch(fam, trade_d),
             "is_liquid": is_liquid,
             "is_quote_suspicious": bool(r.get("is_quote_suspicious")) if pd.notna(r.get("is_quote_suspicious")) else False,
             "snapshot_time": r.get("snapshot_time") if pd.notna(r.get("snapshot_time")) else f"{trade_d.isoformat()} 18:30:00",
@@ -1547,14 +1634,17 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
         })
     out = pd.DataFrame(out_rows).reindex(columns=RATES_IMPLIED_SCHEMA)
     for c in ["settle_price", "volume_today", "num_trades", "open_positions", "implied_rate",
+              "implied_ruonia_fwd_pct", "days_between", "ruonia_fwd_rr_avg", "ruonia_fwd_diff_pp",
               "current_key_rate", "current_ruonia", "spread_implied_vs_current", "days_to_expiration",
               "dte_to_meeting", "dte_to_next_meeting", "index_value", "prev_settle_price",
-              "index_change", "index_return_pct"]:
+              "index_change", "index_return_pct", "series_rank", "settle_change", "implied_rate_change"]:
         out[c] = to_num(out[c])
     if "is_liquid" in out.columns:
         out["is_liquid"] = out["is_liquid"].fillna(False).astype(bool)
     if "is_quote_suspicious" in out.columns:
         out["is_quote_suspicious"] = out["is_quote_suspicious"].fillna(False).astype(bool)
+    if "ruonia_fwd_crosscheck_flag" in out.columns:
+        out["ruonia_fwd_crosscheck_flag"] = out["ruonia_fwd_crosscheck_flag"].fillna(False).astype(bool)
     counts = out.groupby("instrument_type").size().to_dict() if not out.empty else {}
     log.info("rates_implied %s: %d строк %s", out["trade_date"].iloc[0] if not out.empty else "?", len(out), counts)
     return out
@@ -2800,12 +2890,15 @@ def selftest() -> None:
         _rate_fut("KKG7", 14.2, "2027-02-12"),                                 # третье — за лимитом двух ближайших
         _rate_fut("RRX6", 86.0, "2026-11-30", vol=5, oi=50, ntr=1),            # средняя RUONIA: 100-86=14
         _rate_fut("RFZ6", 4.6308, "2026-12-01", vol=5, oi=100, ntr=1),         # индекс RUONIA
+        _rate_fut("RFH7", 4.79, "2027-03-01", vol=5, oi=100, ntr=1),           # следующая квартальная RF
+        _rate_fut("RRF7", 86.0, "2027-01-31", vol=5, oi=50, ntr=1),            # янв-2027 средняя RUONIA -> 14.0
+        _rate_fut("RRG7", 86.5, "2027-02-27", vol=5, oi=50, ntr=1),            # фев-2027 -> 13.5 (кросс-чек RF-fwd)
         _rate_fut("SiZ6", 80000.0, "2026-12-18"),                              # не процентный — отфильтрован
     ])
     _ri = collect_rates_implied(
         _fut_day, pd.DataFrame([{"cb_key_rate": 14.0, "ruonia": 13.8}]),
         {"calendar_reference": {"cbr_meeting_dates": ["2026-10-23", "2026-12-18", "2027-02-12"]}},
-        previous_settle={"RFZ6": 4.6200})
+        previous_settle={"RFZ6": 4.6200, "RFH7": 4.7800, "KKV6": 13.85, "RRX6": 86.4})
     _kk = _ri[_ri["instrument_type"] == "keyrate_futures"].reset_index(drop=True)
     assert list(_kk["secid"]) == ["KKV6", "KKZ6"], _kk          # только два ближайших KK
     assert abs(_kk.loc[0, "implied_rate"] - 13.9) < 1e-9 and abs(_kk.loc[0, "spread_implied_vs_current"] + 0.1) < 1e-9, _kk.loc[0]
@@ -2817,6 +2910,26 @@ def selftest() -> None:
     _rf = _ri[_ri["instrument_type"] == "ruonia_index_futures"].iloc[0]
     assert pd.isna(_rf["implied_rate"]) and pd.isna(_rf["spread_implied_vs_current"]), _rf
     assert abs(_rf["index_change"] - 0.0108) < 1e-9 and abs(_rf["index_value"] - 4.6308) < 1e-9, _rf
+    # RF-пара: форвардная RUONIA на [2026-12-01, 2027-03-01] (90 дней) на строке RFZ6 + кросс-чек с RR
+    _exp_fwd = ((4.79 / 4.6308) ** (365.0 / 90.0) - 1.0) * 100.0
+    assert abs(_rf["implied_ruonia_fwd_pct"] - _exp_fwd) < 1e-9, _rf
+    assert _rf["fwd_period_start"] == "2026-12-01" and _rf["fwd_period_end"] == "2027-03-01" and _rf["days_between"] == 90, _rf
+    assert abs(_rf["ruonia_fwd_rr_avg"] - 13.75) < 1e-9 and not _rf["ruonia_fwd_crosscheck_flag"], _rf
+    _rfh = _ri[_ri["secid"] == "RFH7"].iloc[0]
+    assert pd.isna(_rfh["implied_ruonia_fwd_pct"]) and _rf["series_rank"] == 0 and _rfh["series_rank"] == 1, _rfh
+    # внутрисерийная динамика (тот же SECID к пред. дню), серии не склеиваются
+    assert abs(_kk.loc[0, "settle_change"] - 0.05) < 1e-9 and abs(_kk.loc[0, "implied_rate_change"] - 0.05) < 1e-9, _kk.loc[0]
+    assert abs(_ruon["settle_change"] + 0.4) < 1e-9 and abs(_ruon["implied_rate_change"] - 0.4) < 1e-9, _ruon
+    assert _kk.loc[0, "history_epoch"] == "keyrate_live" and _rf["history_epoch"] == "ruonia_index_live", _ri
+    assert _ruon["history_epoch"] == "ruonia_average_post_resumption", _ruon
+    assert rate_future_epoch("ruonia_average", "2024-09-30") == "ruonia_average_pre_resumption"
+    assert rate_future_epoch("keyrate", "2025-06-02") == "keyrate_pre_live"
+    _ri_strict = collect_rates_implied(
+        _fut_day, pd.DataFrame([{"cb_key_rate": 14.0, "ruonia": 13.8}]),
+        {"calendar_reference": {"cbr_meeting_dates": ["2026-10-23", "2026-12-18", "2027-02-12"]},
+         "rates_implied": {"ruonia_fwd_tolerance_pp": 0.5}},
+        previous_settle={"RFZ6": 4.6200, "RFH7": 4.7800, "KKV6": 13.85, "RRX6": 86.4})
+    assert bool(_ri_strict.loc[_ri_strict["secid"] == "RFZ6", "ruonia_fwd_crosscheck_flag"].iloc[0])   # |diff|~0.9 > 0.5
     assert _cbr_meeting_dates({})[0].isoformat() == "2026-02-13"            # fallback календаря ЦБ
     assert _rates_implied_cfg({"tables": {"rates_implied": {"liquidity": {"min_volume": 5}}}})["min_volume"] == 5
 

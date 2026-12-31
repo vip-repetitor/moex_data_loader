@@ -261,8 +261,9 @@ tables:
       purpose: фьючерс на среднюю ставку RUONIA за месяц; implied_rate = 100 - SETTLEPRICE;
         серия помесячно, ближайшие контракты
     - code: RF (RUONIA)
-      purpose: фьючерс на индекс RUONIA с 19.05.2026; implied_rate напрямую не инвертируется,
-        производный признак — изменение индекса между днями (index_change)
+      purpose: фьючерс на индекс RUONIA с 19.05.2026; implied_rate напрямую не инвертируется (NaN),
+        производные — index_change и implied_ruonia_fwd_pct из соседней пары RF
+        ((RF_next/RF_prev)**(365/days_between)-1)*100 с кросс-чеком против RR на перекрытии
     liquidity:
       min_volume: 1
       min_open_interest: 1
@@ -271,6 +272,16 @@ tables:
       max_contracts_keyrate: 2
       max_contracts_ruonia_average: 12
       max_contracts_ruonia_index: 4
+      ruonia_fwd_tolerance_pp: 2.0
+    rollover_rule: 'SECID хранится в каждой строке; динамику строить только внутри серии
+      (settle_change/implied_rate_change к предыдущему торговому дню того же SECID);
+      между сериями сравнивать только в один календарный день по срезу; ряды разных серий подряд не склеивать'
+    history_depth:
+      KK: 'торги с 29.09.2026; на обучающий период истории нет, эпоху размечать отдельно и не закладывать
+        в conditions признаки, требующие постоянного покрытия'
+      RF: 'торги с 19.05.2026; то же правило эпох и покрытия'
+      RR: 'серии как минимум с 2024 (RUON-9.24); торги прерывались, возобновление 26.06.2025;
+        точную границу разрыва подтвердить живым ISS-сканом истории RR по годам; разрыв размечать эпохой, не добором'
     fields:
     - name: trade_date
       type: date
@@ -300,6 +311,26 @@ tables:
       type: float
       unit: '% годовых'
       purpose: KK — settle; RUON — 100-settle; RF — NaN (уровень индекса не является ставкой)
+    - name: implied_ruonia_fwd_pct
+      type: float
+      unit: '% годовых'
+      purpose: только RF на строке prev — ((RF_next/RF_prev)**(365/days_between)-1)*100 по соседней паре серий
+    - name: ruonia_fwd_crosscheck_flag
+      type: bool
+      unit: '-'
+      purpose: расхождение RF-форвардной RUONIA со средним RR на перекрытии превышает ruonia_fwd_tolerance_pp
+    - name: series_rank
+      type: int
+      unit: '-'
+      purpose: ранг серии в срезе дня внутри семейства; идентификатор серии — только secid
+    - name: settle_change
+      type: float
+      unit: пункты
+      purpose: изменение settle к предыдущему торговому дню того же SECID (внутрисерийная динамика)
+    - name: history_epoch
+      type: str
+      unit: '-'
+      purpose: эпоха глубины семейства (keyrate_live / ruonia_index_live / ruonia_average_pre_resumption или post_resumption)
     - name: spread_implied_vs_current
       type: float
       unit: п.п.
