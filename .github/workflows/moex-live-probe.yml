@@ -298,9 +298,11 @@ jobs:
         run: |
           if [ ! -s probe/report.md ]; then echo "no report"; exit 0; fi
           cat probe/report.md >> "$GITHUB_STEP_SUMMARY" || true
-          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${GITHUB_REF_NAME}" --jq '.[0].number // empty')
+          echo "report bytes: $(wc -c < probe/report.md)"
+          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open" --jq "[.[] | select(.head.ref == \"${GITHUB_REF_NAME}\") | .number] | first // empty")
+          echo "PR_NUMBER='${PR_NUMBER}'"
           if [ -n "$PR_NUMBER" ]; then
-            gh pr comment "$PR_NUMBER" --body-file probe/report.md
+            gh pr comment "$PR_NUMBER" --body-file probe/report.md || gh issue create --title "MOEX live probe ${GITHUB_SHA}" --body-file probe/report.md
           else
             gh issue create --title "MOEX live probe ${GITHUB_SHA}" --body-file probe/report.md
           fi
