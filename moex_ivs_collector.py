@@ -273,7 +273,7 @@ RATES_IMPLIED_SCHEMA = ["trade_date", "secid", "shortname", "instrument_type", "
 class ISSClient:
     base_url: str = ISS_BASE
     min_interval: float = MIN_INTERVAL_S
-    timeout: int = 45
+    timeout: int = 30
     retries: int = MAX_RETRIES
     ssl_context: Any = None        # напр. из MOEX_ISS_CA (российский корневой CA, см. README)
     _last_call: float = field(default=0.0, repr=False)
@@ -973,7 +973,7 @@ def _finalize_options(df: pd.DataFrame) -> pd.DataFrame:
         if c in df.columns:
             df[c] = to_num(df[c])
     if "is_liquid" in df:
-        df["is_liquid"] = df["is_liquid"].fillna(False).astype(bool)
+        df["is_liquid"] = df["is_liquid"].fillna(0).astype(bool)
     else:
         df["is_liquid"] = False
     return _ensure_greedy_flags(df)
@@ -988,7 +988,7 @@ def _finalize_futures(df: pd.DataFrame) -> pd.DataFrame:
         if c in df.columns:
             df[c] = to_num(df[c])
     if "is_liquid" in df.columns:
-        df["is_liquid"] = df["is_liquid"].fillna(False).astype(bool)
+        df["is_liquid"] = df["is_liquid"].fillna(0).astype(bool)
     return _ensure_greedy_flags(df)
 
 
