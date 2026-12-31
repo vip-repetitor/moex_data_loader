@@ -1,0 +1,145 @@
+name: MOEX live probe
+
+on:
+  push:
+    branches:
+      - arena/9178da91-moex-data-loader
+    paths:
+      - .github/workflows/moex-live-probe.yml
+      - moex_ivs_collector.py
+      - ddpm_ivs_dataset_spec.yaml
+      - requirements.txt
+  workflow_dispatch:
+    inputs:
+      eod_date:
+        description: Дата процентных фьючерсов (KK/RR/RF)
+        required: false
+        default: "2026-10-01"
+      options_date:
+        description: Дата EOD-сэмпла опционов/фьючерсов
+        required: false
+        default: "2025-06-02"
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      EOD_DATE: ${{ inputs.eod_date || '2026-10-01' }}
+      OPTIONS_DATE: ${{ inputs.options_date || '2025-06-02' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Probe ISS endpoints (curl + JSON summary)
+        run: |
+          mkdir -p probe
+          python - <<'PY'
+          import json, urllib.request, urllib.error
+          from pathlib import Path
+          base = "https://iss.moex.com/iss/"
+          urls = {
+              "engines": "engines.json",
+              "search_KKZ6": "securities.json?q=KKZ6&iss.json=extended&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_RFZ6": "securities.json?q=RFZ6&iss.json=extended&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_RRF6": "securities.json?q=RRF6&iss.json=extended&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_KEYRATE": "securities.json?q=KEYRATE&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_RUONIA": "securities.json?q=RUONIA&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "sec_KKZ6": "securities/KKZ6.json?iss.json=extended&iss.meta=off",
+              "sec_RFZ6": "securities/RFZ6.json?iss.json=extended&iss.meta=off",
+            "rvi_description": "securities/RVI.json?iss.meta=off&iss.only=description",
+              "index_boards": "engines/stock/markets/index/boards.json?iss.meta=off",
+          }
+          outdir = Path("probe"); outdir.mkdir(exist_ok=True)
+          for name, rel in urls.items():
+              url = base + rel
+              print(f"== {name}: {url}", flush=True)
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "ivs-collector-live-probe"})
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      raw = resp.read()
+                      print("status", resp.status, "bytes", len(raw))
+                  (outdir / f"{name}.json").write_bytes(raw)
+                  data = json.loads(raw.decode("utf-8", errors="replace"))
+                  if isinstance(data, dict):
+                      for k, v in data.items():
+                          if isinstance(v, dict) and "columns" in v:
+                              rows = v.get("data") or []
+                              print(f"  block {k}: {len(rows)} rows; columns={v.get('columns')}")
+                              if rows:
+                                  print(f"  first row: {rows[0]}")
+                          elif k == "description" and isinstance(v, dict):
+                              print(f"  block {k}: columns={v.get('columns')} rows={len(v.get('data') or [])}")
+                              for r in (v.get("data") or [])[:20]:
+                                  print("   ", r)
+                  elif isinstance(data, list):
+                      print(f"  list len={len(data)}; first={data[0] if data else None}")
+              except Exception as e:
+                  print("FAILED:", repr(e))
+          PY
+        continue-on-error: true
+
+      - name: Diagnose RVI path
+        run: |
+          python moex_ivs_collector.py --diagnose-rvi 2>&1 | tee probe/diagnose_rvi.log
+        continue-on-error: true
+
+      - name: EOD sample options/futures
+        run: |
+          python moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
+            --tables options,futures --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
+        continue-on-error: true
+
+      - name: EOD sample rate futures (KK/RR/RF)
+        run: |
+          python moex_ivs_collector.py --mode eod --from "${EOD_DATE}" --till "${EOD_DATE}" \
+            --tables futures,rates_implied --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_rates_${EOD_DATE}.log"
+        continue-on-error: true
+
+      - name: Summarize collected sample
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import pandas as pd
+          root = Path("data/raw")
+          print("files:")
+          for p in sorted(root.rglob("*")):
+              if p.is_file():
+                  print(p, p.stat().st_size)
+          for table in ("futures_snapshot", "options_snapshot", "rates_implied"):
+              for p in sorted(root.glob(f"{table}/date=*/*/*.parquet"))[:50]:
+                  try:
+                      df = pd.read_parquet(p)
+                  except Exception as e:
+                      print(p, "PARQUET ERROR", repr(e)); continue
+                  print(f"\n{p}: {len(df)} rows")
+                  print("columns:", list(df.columns))
+                  cols = [c for c in ["secid", "underlying_asset", "settle_price", "volume_today", "open_positions", "implied_rate", "instrument_type", "index_change"] if c in df.columns]
+                  if cols:
+                      print(df[cols].head(10).to_string(index=False))
+          PY
+        continue-on-error: true
+
+      - name: Upload probe artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: moex-live-probe
+          path: |
+            probe/
+            data/raw/
+          if-no-files-found: warn
+          retention-days: 14
