@@ -341,9 +341,15 @@ class ISSClient:
         cols: list[str] | None = None
         rows: list[list] = []
         block_name: str | None = None
+        pages = 0
+        prev_first: list | None = None
         while True:
             params["start"] = start
             js = self.get_json(path, params)
+            pages += 1
+            if pages > 5000:
+                log.warning("%s: лимит страниц пагинации, стоп на start=%d", path, start)
+                break
             blocks = {k: v for k, v in js.items()
                       if isinstance(v, dict) and "columns" in v and isinstance(v.get("data"), list)}
             if prefer:
@@ -365,6 +371,11 @@ class ISSClient:
                 cols = bcols
             elif bcols != cols:
                 raise RuntimeError(f"Схема колонок изменилась между страницами: {path}")
+            if block["data"] and prev_first is not None and block["data"][0] == prev_first:
+                log.warning("%s: ISS повторяет первую строку страницы на start=%d (start игнорируется?), стоп", path, start)
+                break
+            if block["data"]:
+                prev_first = block["data"][0]
             rows.extend(block["data"])
             if not block["data"]:
                 break
@@ -684,20 +695,24 @@ def load_series_directory(client: ISSClient, asset_codes: list[str]) -> pd.DataF
     central_strike, underlying_asset (+ опционально series_type).
     """
     frames = []
-    for asset in sorted({a for a in asset_codes if a}):
+    assets_sorted = sorted({a for a in asset_codes if a})
+    for idx, asset in enumerate(assets_sorted, 1):
         rows_all, quarterly_names = pd.DataFrame(), set()
         try:
             js = client.get_json(SERIES_PATH, {"asset_code": asset, "iss.meta": "off"})
             rows_all = block_to_df(js, prefer=["series"])
         except Exception as e:  # noqa: BLE001
             log.warning("серии %s: %s", asset, e)
-        try:
-            jsq = client.get_json(SERIES_PATH, {"asset_code": asset, "series_type": "Q", "iss.meta": "off"})
-            qdf = block_to_df(jsq, prefer=["series"])
-            if not qdf.empty and "name" in qdf.columns:
-                quarterly_names = set(qdf["name"].astype(str))
-        except Exception as e:  # noqa: BLE001
-            log.info("серии %s: Q-выборка недоступна (%s), квартальные — по эвристике", asset, e)
+        if "series_type" not in rows_all.columns:
+            # колонки типа серии в выдаче нет — квартальные помечаем отдельной Q-выборкой;
+            # если series_type отдаётся напрямую, второй запрос на актив не нужен вовсе
+            try:
+                jsq = client.get_json(SERIES_PATH, {"asset_code": asset, "series_type": "Q", "iss.meta": "off"})
+                qdf = block_to_df(jsq, prefer=["series"])
+                if not qdf.empty and "name" in qdf.columns:
+                    quarterly_names = set(qdf["name"].astype(str))
+            except Exception as e:  # noqa: BLE001
+                log.info("серии %s: Q-выборка недоступна (%s), квартальные — по эвристике", asset, e)
         if rows_all.empty:
             continue
         rows_all = rows_all.copy()
@@ -705,6 +720,8 @@ def load_series_directory(client: ISSClient, asset_codes: list[str]) -> pd.DataF
         rows_all["_is_quarterly_series"] = rows_all.get("name", "").astype(str).isin(quarterly_names) \
             if "name" in rows_all.columns else False
         frames.append(rows_all)
+        if idx % 25 == 0:
+            log.info("серии: обработано %d/%d активов", idx, len(assets_sorted))
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)
@@ -2518,10 +2535,11 @@ def _load_directories(client: ISSClient, config: dict) -> tuple[pd.DataFrame, pd
     обогащение истёкших инструментов ограничено парсером кодов — см. README, раздел ограничений)."""
     opt_dir = load_board_directory(client, OPTIONS_BOARD_PATH)
     fut_dir = load_board_directory(client, FUTURES_BOARD_PATH)
+    # серии нужны только активам с опционами: фьючерсные ASSETCODE без опционов
+    # (KK/RR/RF/MXI/...) справочник серий не требуют, а тянуть их по всем — сотни запросов
     asset_codes = set()
-    for df_ in (opt_dir, fut_dir):
-        if not df_.empty and "ASSETCODE" in df_.columns:
-            asset_codes |= {str(a) for a in df_["ASSETCODE"].dropna().unique()}
+    if not opt_dir.empty and "ASSETCODE" in opt_dir.columns:
+        asset_codes = {str(a) for a in opt_dir["ASSETCODE"].dropna().unique()}
     series_dir = load_series_directory(client, sorted(asset_codes)) if asset_codes else pd.DataFrame()
     log.info("справочники: опционы=%d, фьючерсы=%d, серии=%d (активов: %d)",
              len(opt_dir), len(fut_dir), len(series_dir), len(asset_codes))

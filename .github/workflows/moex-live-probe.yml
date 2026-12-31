@@ -121,6 +121,7 @@ jobs:
         continue-on-error: true
 
       - name: Diagnose RVI path
+        timeout-minutes: 10
         run: |
           python -u moex_ivs_collector.py --diagnose-rvi 2>&1 | tee probe/diagnose_rvi.log
         continue-on-error: true
@@ -138,6 +139,7 @@ jobs:
         continue-on-error: true
 
       - name: Probe RR history depth by date
+        timeout-minutes: 15
         continue-on-error: true
         run: |
           python -u - <<'PY' 2>&1 | tee probe/rr_depth.log
