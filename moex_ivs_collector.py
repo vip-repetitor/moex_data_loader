@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import logging
 import os
 import re
@@ -273,7 +274,7 @@ class ISSClient:
                       prefer: list[str] | None = None) -> dict[str, list]:
         """Исторические эндпоинты отдают максимум 100 строк на страницу; склеиваем по cursor.
 
-        Возвращает {имя_блока: {"columns": [...], "rows": [[...], ...]}}.
+        Возвращает {имя_блока: {"columns": [...], "data": [[...], ...]}} (как в ответе ISS).
         """
         params = dict(params or {})
         start = 0
@@ -314,7 +315,7 @@ class ISSClient:
             if total is None and len(block["data"]) < PAGE_SIZE:
                 break           # курсора нет, а страница короткая — дальше пусто
             start += len(block["data"])
-        return {block_name: {"columns": cols or [], "rows": rows}}
+        return {block_name: {"columns": cols or [], "data": rows}}
 
     def try_paths(self, paths: list[str], params: dict | None = None,
                   prefer: list[str] | None = None) -> tuple[str | None, dict]:
@@ -711,6 +712,7 @@ def _enrich_options(out: pd.DataFrame, directory: pd.DataFrame, series_dir: pd.D
     dirinfo = pd.DataFrame()
     if directory is not None and not directory.empty and "SECID" in directory.columns:
         dirinfo = directory.drop_duplicates("SECID").set_index("SECID").reindex(out["secid"])
+        dirinfo.index = out.index   # выравнивание по позициям (индекс dirinfo — SECID, не строки out)
         out = out.copy()
         # OPTIONTYPE перекрывает парсер
         if "OPTIONTYPE" in dirinfo.columns:
@@ -799,8 +801,10 @@ def _finalize_options(df: pd.DataFrame) -> pd.DataFrame:
     for c in NUMERIC_OPTIONS + ["num_trades", "volume_today", "open_positions", "dte"]:
         if c in df.columns:
             df[c] = to_num(df[c])
-    if "is_liquid" not in df or df["is_liquid"].isna().all():
-        df["is_liquid"] = df["is_liquid"].fillna(False) if "is_liquid" in df else False
+    if "is_liquid" in df:
+        df["is_liquid"] = df["is_liquid"].fillna(False).astype(bool)
+    else:
+        df["is_liquid"] = False
     return df
 
 
@@ -956,6 +960,7 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
     out["expiration_is_approx"] = parsed[1].notna()
     if directory is not None and not directory.empty and "SECID" in directory.columns:
         dirinfo = directory.drop_duplicates("SECID").set_index("SECID").reindex(out["secid"])
+        dirinfo.index = out.index
         if "LASTTRADEDATE" in dirinfo.columns:
             vals = dirinfo["LASTTRADEDATE"].astype(str).str[:10]
             m = vals.notna() & vals.str.match(r"\d{4}-\d{2}-\d{2}")
@@ -985,7 +990,7 @@ def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFram
         df = block_to_df(js, prefer=["history"])
         if df.empty:
             continue
-        out = pd.DataFrame({"trade_date": d, "ticker": src["ticker"]})
+        out = pd.DataFrame({"trade_date": d, "ticker": src["ticker"]}, index=df.index)
         for name, cands in [("open", ["OPEN"]), ("high", ["HIGH"]), ("low", ["LOW"]),
                             ("close", ["CLOSE"]), ("volume", ["VOLUME", "VALTODAY"]),
                             ("num_trades", ["NUMTRADES"])]:
@@ -996,8 +1001,16 @@ def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFram
     return pd.concat(frames, ignore_index=True)
 
 
-def collect_rvi(client: ISSClient, d: str, rvi_csv: str | None = None) -> pd.DataFrame:
-    """rvi_value на дату: история индекса RVI (CLOSE); fallback — CSV (date,rvi_value)."""
+def collect_rvi(client: ISSClient, d: str, rvi_csv: str | None = None,
+                cache: dict[str, float] | None = None) -> pd.DataFrame:
+    """rvi_value на дату: история индекса RVI (CLOSE); fallback — CSV (date,rvi_value).
+
+    cache — предзагруженный диапазон {дата: значение} (load_rvi_range); если задан, сеть не дёргаем.
+    """
+    if cache is not None:
+        if d in cache:
+            return pd.DataFrame([{"trade_date": d, "rvi_value": cache[d], "source_path": "range_cache"}])
+        return pd.DataFrame()
     if rvi_csv:
         rf = pd.read_csv(rvi_csv)
         col_d = pick(rf, "date", "TRADEDATE")
@@ -1058,6 +1071,154 @@ def collect_rates(client: ISSClient, d: str, rates_csv: str | None,
         return pd.DataFrame()
     return pd.DataFrame([{"trade_date": d, "ruonia": ruonia, "cb_key_rate": key_rate,
                           "source": source or "csv"}])
+
+
+# ---------------------------------------------------------------- ставки ЦБ: публичный SOAP DailyInfo.asmx
+# Источник подтверждён документацией Банка России (cbr.ru/development/dws):
+# методы KeyRate(fromDate, ToDate) и Ruonia(fromDate, ToDate) веб-сервиса
+# https://www.cbr.ru/DailyInfoWebServ/DailyInfo.asmx (namespace http://web.cbr.ru/).
+# Ответ — вложенный XML-датасет: KeyRate -> <KR><DateMet/><Rate/></KR> (только даты смены ставки),
+# Ruonia -> <ro><DateMet/><ruo/></ro> (рабочие дни). Формы полей сверены с открытой
+# библиотекой cbrapi (mbk-dev/cbrapi), парсер покрыт фикстурами ниже в selftest.
+import xml.etree.ElementTree as ET
+
+CBR_SOAP_URL = "https://www.cbr.ru/DailyInfoWebServ/DailyInfo.asmx"
+CBR_NS = "http://web.cbr.ru/"
+
+
+def _cbr_envelope(method: str, d0: str, d1: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
+        ' xmlns:xsd="http://www.w3.org/2001/XMLSchema"'
+        ' xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+        f'<soap:Body><{method} xmlns="{CBR_NS}"><fromDate>{d0}</fromDate><ToDate>{d1}</ToDate></{method}>'
+        '</soap:Body></soap:Envelope>'
+    ).encode("utf-8")
+
+
+def parse_cbr_dataset(xml_text: str, row_tag: str, value_tag: str) -> list[tuple[str, float]]:
+    """Датасет CBR (строка XML внутри SOAP-ответа *Result) -> [(дата, значение % годовых)].
+
+    Числа могут быть с запятой; даты вида 2023-01-01T00:00:00 — берём дату.
+    """
+    out: list[tuple[str, float]] = []
+    if not xml_text:
+        return out
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return out
+    for row in root.iter():
+        if row.tag.split("}")[-1] != row_tag:
+            continue
+        vals = {c.tag.split("}")[-1]: (c.text or "").strip() for c in row}
+        dt = vals.get("DateMet", "")[:10]
+        v = vals.get(value_tag, "")
+        try:
+            out.append((dt, float(v.replace(",", "."))))
+        except ValueError:
+            continue
+    return out
+
+
+class CBRClient:
+    """Кэширующий клиент ставок ЦБ: один диапазонный запрос на весь прогон (не per-day)."""
+
+    def __init__(self, timeout: int = 30, retries: int = 3):
+        self.timeout, self.retries = timeout, retries
+        self._by_date: dict[str, dict[str, float]] = {}
+        self._span: tuple[str, str] | None = None
+
+    def _call(self, method: str, d0: str, d1: str) -> str:
+        body = _cbr_envelope(method, d0, d1)
+        last_err: Exception | None = None
+        for attempt in range(self.retries):
+            try:
+                req = urllib.request.Request(
+                    CBR_SOAP_URL, data=body, method="POST",
+                    headers={"Content-Type": "text/xml; charset=utf-8",
+                             "SOAPAction": f'"{CBR_NS}{method}"',
+                             "User-Agent": "ivs-collector/2.0"})
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    text = resp.read().decode("utf-8", errors="replace")
+                root = ET.fromstring(text)
+                for el in root.iter():
+                    if el.tag.split("}")[-1] == f"{method}Result" and el.text:
+                        return el.text
+                return text        # неожиданная форма — парсер датасета попытается сам
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+                if attempt < self.retries - 1:
+                    time.sleep(min(2 ** attempt, 10))
+        raise RuntimeError(f"CBR SOAP {method} недоступен: {last_err}")
+
+    def preload(self, d0: str, d1: str) -> None:
+        """Загружает [d0, d1] одним запросом на метод; ключевая ставка — ffill по датам смены,
+        RUONIA — значение рабочего дня с ffill на выходные (дата ставки публикуется на след. раб. день)."""
+        self._span = (d0, d1)
+        series: dict[str, list[tuple[str, float]]] = {
+            "cb_key_rate": parse_cbr_dataset(self._call("KeyRate", d0, d1), "KR", "Rate"),
+            "ruonia": parse_cbr_dataset(self._call("Ruonia", d0, d1), "ro", "ruo"),
+        }
+        start = date.fromisoformat(d0) - timedelta(days=31)   # запас для ffill на левом крае
+        end = date.fromisoformat(d1)
+        state: dict[str, float | None] = {k: None for k in series}
+        idx = {k: 0 for k in series}
+        cur = start
+        while cur <= end:
+            ds = cur.isoformat()
+            for key, rows in series.items():
+                while idx[key] < len(rows) and rows[idx[key]][0] <= ds:
+                    state[key] = rows[idx[key]][1]
+                    idx[key] += 1
+                if cur >= date.fromisoformat(d0):
+                    self._by_date.setdefault(ds, {})[key] = state[key]
+            cur += timedelta(days=1)
+        log.info("CBR ставки: загружено дат %d за [%s..%s]", len(self._by_date), d0, d1)
+
+    def get(self, d: str) -> dict | None:
+        row = self._by_date.get(d)
+        if not row or all(v is None for v in row.values()):
+            return None
+        return {"ruonia": row.get("ruonia"), "cb_key_rate": row.get("cb_key_rate")}
+
+
+def _maybe_cbr(args: argparse.Namespace, d0: str, d1: str) -> CBRClient | None:
+    """SOAP ЦБ нужен для rates и для дисконтирования премиальных в IV; при недоступности — CSV."""
+    args._cbr_cache = None
+    if getattr(args, "no_cbr", False):
+        return None
+    if "rates" not in args.tables and (getattr(args, "no_iv", False) or "iv" not in args.tables):
+        return None
+    client = CBRClient()
+    try:
+        client.preload(d0, d1)
+    except Exception as e:  # noqa: BLE001
+        log.warning("ставки ЦБ недоступны (%s) — останется CSV (--rates-csv) или пустая таблица rates", e)
+        return None
+    args._cbr_cache = client
+    return client
+
+
+def load_rvi_range(client: ISSClient, d0: str, d1: str, rvi_csv: str | None) -> dict[str, float]:
+    """RVI за диапазон одним запросом (или из CSV): {дата: значение}. Пустой {} = источники молчат."""
+    if rvi_csv and Path(rvi_csv).exists():
+        rf = pd.read_csv(rvi_csv)
+        col_d, col_v = pick(rf, "date", "TRADEDATE"), pick(rf, "rvi_value", "RVI", "value", "CLOSE")
+        if col_d and col_v:
+            return {str(a)[:10]: float(b) for a, b in zip(rf[col_d], rf[col_v]) if pd.notna(b)}
+        log.warning("RVI CSV %s: нет нужных колонок (date, rvi_value)", rvi_csv)
+    path, js = client.try_paths(RVI_PATHS, {"from": d0, "till": d1}, prefer=["history"])
+    if path is None:
+        return {}
+    df = block_to_df(js, prefer=["history"])
+    val_col = pick(df, "CLOSE", "VALUE", "RVI", "LAST")
+    dcol = pick(df, "TRADEDATE", "date")
+    if not val_col or not dcol:
+        return {}
+    return {str(a)[:10]: float(b) for a, b in zip(df[dcol], to_num(df[val_col])) if pd.notna(b)}
+
 
 
 # ---------------------------------------------------------------- live-режим
@@ -1175,8 +1336,6 @@ def collect_futures_live(client: ISSClient, config: dict, assetcodes: list[str] 
 #  - premium (европейские на спот): та же формула по форварду F=S*exp((r-q)T) с дисконтом
 #    DF=exp(-rT); q=0 (дивидендная доходность не моделируется, для акций это оговорка README).
 # Решатель: Ньютон по веге внутри бисеционной вилки [1e-4, 5.0], ценовой eps=1e-6.
-import math
-
 IV_SIGMA_LO, IV_SIGMA_HI, IV_PRICE_EPS = 1e-4, 5.0, 1e-6
 IV_MISMATCH_PP = 0.02          # расхождение с биржевой IV > 2 п.п. -> карантин (data_quality)
 
@@ -1635,6 +1794,9 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     d1 = date.fromisoformat(args.till_date)
     tables = args.tables
     opt_dir, fut_dir, series_dir = _load_directories(client, config)
+    _maybe_cbr(args, args.from_date, args.till_date)
+    if "rvi" in tables:
+        args._rvi_cache = load_rvi_range(client, args.from_date, args.till_date, getattr(args, "rvi_csv", None))
     report: list[dict] = []
     d = d0
     while d <= d1:
@@ -1675,7 +1837,7 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
             _report_row(report, ds, "iv_snapshot", iv,
                         "" if not iv.empty else "опции пусты — IV считать не из чего")
         if "rvi" in tables:
-            rvi = collect_rvi(client, ds, getattr(args, "rvi_csv", None))
+            rvi = collect_rvi(client, ds, getattr(args, "rvi_csv", None), cache=getattr(args, "_rvi_cache", None))
             save_partition(rvi, out_dir, "rvi", ds)
             _report_row(report, ds, "rvi", rvi, "" if not rvi.empty else "RVI недоступен (нужен --rvi-csv)")
         d += timedelta(days=1)
@@ -1688,6 +1850,9 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     ds = now.date().isoformat()
     log.info("live-срез %s, фаза клиринга: %s (МСК)", now.strftime("%Y-%m-%d %H:%M:%S"), snapshot_phase(now))
     _, _, series_dir = _load_directories(client, config)
+    _maybe_cbr(args, ds, ds)
+    if "rvi" in args.tables:
+        args._rvi_cache = load_rvi_range(client, ds, ds, getattr(args, "rvi_csv", None))
     assetcodes = [a.strip() for a in (args.assets or "").split(",") if a.strip()] or None
     report: list[dict] = []
     iv_on = "iv" in args.tables or not getattr(args, "no_iv", False)
@@ -1719,7 +1884,7 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     if "spot" in args.tables:
         save_partition(spot, out_dir, "underlying_spot", ds)
     if "rvi" in args.tables:
-        rvi = collect_rvi(client, ds, getattr(args, "rvi_csv", None))
+        rvi = collect_rvi(client, ds, getattr(args, "rvi_csv", None), cache=getattr(args, "_rvi_cache", None))
         save_partition(rvi, out_dir, "rvi", ds)
         _report_row(report, ds, "rvi", rvi)
     if "rates" in args.tables:
@@ -1878,6 +2043,102 @@ def selftest() -> None:
     prow = ivp.iloc[0]
     assert abs(prow["iv_settle"] - 0.25) < 1e-4 and prow["forward_source"] == "spot" and prow["cell_valid"], prow
 
+
+    # --- CBR SOAP: парсер датасетов по реальным формам KeyRate/Ruonia, конверт запроса
+    kr_xml = ("<root><KR><DateMet>2023-01-01T00:00:00</DateMet><Rate>7.5</Rate></KR>"
+              "<KR><DateMet>2023-06-01T00:00:00</DateMet><Rate>8,5</Rate></KR></root>")
+    assert parse_cbr_dataset(kr_xml, "KR", "Rate") == [("2023-01-01", 7.5), ("2023-06-01", 8.5)]
+    ro_xml = "<root><ro><DateMet>2023-01-03T00:00:00</DateMet><ruo>7.50</ruo></ro></root>"
+    assert parse_cbr_dataset(ro_xml, "ro", "ruo") == [("2023-01-03", 7.5)]
+    env = _cbr_envelope("KeyRate", "2025-06-01", "2025-06-30").decode()
+    assert "KeyRate" in env and "2025-06-01" in env and "DailyInfo" not in env
+
+    # --- офлайн smoke: EOD-прогон на фейковом ISS (реальные формы блоков/колонок), партиции + IV
+    import tempfile
+    class _FakeISS(ISSClient):
+        """Отдаёт canned-страницы в реальных формах ISS; история строится от даты запроса."""
+
+        def _opt_rows(self, d):
+            F0, T0 = 80000.0, (date(2025, 6, 19) - date.fromisoformat(d)).days / 365
+            cols = ["TRADEDATE", "SECID", "BOARDID", "OPEN", "HIGH", "LOW", "CLOSE", "VALUE",
+                    "VOLUME", "OPENPOSITION", "OPENPOSITIONVALUE", "SETTLEPRICE", "WAPRICE",
+                    "SETTLEPRICEDAY", "CHANGE", "QTY", "NUMTRADES"]
+            rows = []
+            for K in (75000.0, 80000.0, 85000.0):
+                for cp, ml in (("CALL", "F"), ("PUT", "R")):      # июнь-2025: F=call, R=put
+                    liquid = int(K) != 75000
+                    rows.append([d, f"Si{int(K)}B{ml}5", "ROPD", None, None, None, None, None,
+                                 100 if liquid else 0, 500, None,
+                                 round(black_price(F0, K, T0, 0.20, cp == "CALL"), 3), None, None, None, None,
+                                 5 if liquid else 0])
+            return cols, rows
+
+        def get_json(self, path, params=None, retries=None):
+            p = path.strip("/")
+            if p == OPTIONS_BOARD_PATH:      # справочник опционов (только securities)
+                cols = ["SECID", "SHORTNAME", "OPTIONTYPE", "STRIKE", "LASTTRADEDATE", "ASSETCODE",
+                        "UNDERLYINGASSET", "UNDERLYINGSETTLEPRICE", "SETTLEPRICE_CLR"]
+                rows = []
+                for K in (75000, 80000, 85000):
+                    for ot, ml in (("C", "F"), ("P", "R")):
+                        rows.append([f"Si{K}B{ml}5", f"Si-6.25M190625{ot}A{K}", ot, K,
+                                     "2025-06-19", "Si", "SiM5", 80000.0, 100.0])
+                return {"securities": {"columns": cols, "data": rows}}
+            if p == FUTURES_BOARD_PATH:
+                return {"securities": {"columns": ["SECID", "SHORTNAME", "ASSETCODE", "LASTTRADEDATE"],
+                                        "data": [["SiM5", "Si-6.25", "Si", "2025-06-19"],
+                                                 ["SiU5", "Si-9.25", "Si", "2025-09-18"]]}}
+            if p == SERIES_PATH:
+                if (params or {}).get("series_type") == "Q":
+                    return {"series": {"columns": ["name"], "data": []}}
+                return {"series": {"columns": ["name", "expiration_date", "option_on_spot", "is_traded",
+                                                "central_strike", "underlying_asset"],
+                                    "data": [["Si-6.25M190625XA", "2025-06-19", 0, 1, 80000, "SiM5"]]}}
+            if "index/securities/RVI" in p:
+                d = (params or {}).get("from", "2025-06-02")
+                return {"history": {"columns": ["TRADEDATE", "CLOSE"], "data": [[d, 25.5]]}}
+            return {}
+
+        def get_paginated(self, path, params=None, prefer=None):
+            p = path.strip("/")
+            params = params or {}
+            if p == OPTIONS_HISTORY_PATH:
+                cols, rows = self._opt_rows(params.get("date", "2025-06-02"))
+                return {"history": {"columns": cols, "data": rows}}
+            if p == FUTURES_HISTORY_PATH:
+                cols = ["TRADEDATE", "SECID", "OPEN", "HIGH", "LOW", "CLOSE", "SETTLEPRICE",
+                        "VOLUME", "OPENPOSITION", "NUMTRADES"]
+                d = params.get("date", "2025-06-02")
+                rows = [[d, "SiM5", 79900, 80100, 79800, 80050, 80000.0, 1000, 100000, 50],
+                        [d, "SiU5", 80400, 80600, 80300, 80550, 80500.0, 200, 30000, 10]]
+                return {"history": {"columns": cols, "data": rows}}
+            if "index/securities/IMOEX" in p:
+                return {"history": {"columns": ["TRADEDATE", "CLOSE"], "data": [["2025-06-02", 3200.0]]}}
+            return {}
+
+    import types as _types
+    with tempfile.TemporaryDirectory() as td:
+        sargs = _types.SimpleNamespace(
+            out=td, from_date="2025-06-02", till_date="2025-06-03", tables=["options", "futures", "spot", "rvi", "rates"],
+            assets=None, rates_csv=None, rvi_csv=None, no_iv=False, no_cbr=True, force=True, _cbr_cache=None)
+        run_eod(_FakeISS(), sargs, {})
+        root = Path(td)
+        opt_files = list(root.glob("options_snapshot/date=2025-06-02/*/*.parquet"))
+        iv_files = list(root.glob("iv_snapshot/date=2025-06-02/*/*.parquet"))
+        fut_files = list(root.glob("futures_snapshot/date=2025-06-02/*/*.parquet"))
+        assert opt_files and iv_files and fut_files, sorted(str(p) for p in root.rglob("*") if p.is_file())
+        assert (root / "run_report.csv").exists()
+        opts_day = pd.concat([pd.read_parquet(p) for p in opt_files])
+        iv_day = pd.concat([pd.read_parquet(p) for p in iv_files])
+        assert len(opts_day) == 6 and opts_day["strike"].notna().all(), opts_day
+        atm_opt = opts_day[(opts_day["secid"] == "Si80000BF5")].iloc[0]
+        assert atm_opt["callput"] == "CALL" and atm_opt["underlying_future"] == "SiM5"             and atm_opt["contract_kind"] == "margined_futures" and atm_opt["series_type"] == "quarterly", atm_opt
+        med_iv = iv_day["iv_settle"].median()
+        assert abs(med_iv - 0.20) < 0.005, iv_day[["secid", "iv_settle"]]          # медиана своя IV vs 20% (биржевой нет в истории)
+        assert int(iv_day["cell_valid"].sum()) >= 2, iv_day
+        liq_files = list(root.glob("options_snapshot_liquid/date=2025-06-02/*/*.parquet"))
+        assert liq_files and len(pd.concat([pd.read_parquet(p) for p in liq_files])) < len(opts_day)  # покрытие после фильтров < до
+
     print("selftest OK")
 
 
@@ -1892,7 +2153,7 @@ def main() -> None:
     ap.add_argument("--assets", default=None,
                     help="ASSETCODE через запятую (Si,RTS,BR,...): запросы истории/доски по этим активам")
     ap.add_argument("--out", default="data/raw")
-    ap.add_argument("--rates-csv", default=None, help="CSV с колонками date,ruonia,key_rate (% годовых)")
+    ap.add_argument("--rates-csv", default=None, help="CSV с колонками date,ruonia,key_rate (%% годовых)")
     ap.add_argument("--rvi-csv", default=None, help="CSV с колонками date,rvi_value (fallback для RVI)")
     ap.add_argument("--no-cbr", action="store_true", help="не ходить в SOAP Банка России за ставками")
     ap.add_argument("--no-iv", action="store_true", help="не считать iv_snapshot (Black-76)")
