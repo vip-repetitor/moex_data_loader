@@ -27,8 +27,8 @@ from __future__ import annotations
 import argparse
 import bisect
 import json
-import math
 import logging
+import math
 import os
 import random
 import re
@@ -38,6 +38,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET  # SOAP Банка России (CBRClient)
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -47,6 +48,11 @@ try:
     import yaml
 except ImportError:  # конфиг необязателен: есть встроенные значения по умолчанию
     yaml = None
+
+try:
+    import requests  # keep-alive транспорт к ISS (Session); нет библиотеки — urllib-fallback
+except ImportError:
+    requests = None  # type: ignore[assignment]
 
 try:
     import pandas as pd
@@ -332,6 +338,8 @@ class ISSClient:
     circuit_failures: int = CIRCUIT_FAILURES  # подряд проваленных запросов до останова прогона
     _last_call: float = field(default=0.0, repr=False)
     _consecutive_failures: int = field(default=0, repr=False)
+    _session: Any = field(default=None, repr=False, compare=False)  # requests.Session (keep-alive)
+    _verify: Any = field(default=True, repr=False, compare=False)   # verify для Session: SSLContext/путь/True
 
     def __post_init__(self) -> None:
         """iss.moex.com подписан Russian Trusted Root CA (Минцифры): без этого корня в trust store
@@ -343,6 +351,22 @@ class ISSClient:
             except Exception as e:  # noqa: BLE001
                 log.warning("MOEX_ISS_CA=%s не загрузился (%s) — иду с системным trust store", os.environ["MOEX_ISS_CA"], e)
                 self.ssl_context = None
+        # Keep-alive сессия: один TLS-хендшейк на прогон вместо сотен (urllib открывает
+        # новое соединение на каждый запрос — лишняя нагрузка и на нас, и на биржу).
+        # MOEX_ISS_NO_SESSION=1 — принудительный urllib-fallback.
+        if requests is not None and not os.environ.get("MOEX_ISS_NO_SESSION"):
+            try:
+                from requests.adapters import HTTPAdapter
+                sess = requests.Session()
+                adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                sess.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
+                self._session = sess
+                self._verify = self.ssl_context if self.ssl_context is not None else True
+            except Exception as e:  # noqa: BLE001
+                log.warning("requests.Session не создался (%s) — иду через urllib", e)
+                self._session = None
 
     def _throttle(self) -> None:
         """Пейсинг: не чаще одного запроса в min_interval секунд (анти-бан)."""
@@ -363,7 +387,7 @@ class ISSClient:
             return retry_after_s
         return random.uniform(0.0, min(RETRY_CAP_S, RETRY_BASE_S * (2 ** attempt)))
 
-    def _blocked_error(self, url: str, err: Exception | None) -> ISSBlockedError:
+    def _blocked_error(self, url: str, err: BaseException | None) -> ISSBlockedError:
         """Текст останова circuit breaker'а: вероятен троттлинг/бан IP, долбёжка вредна."""
         tail = f" (последний: {url}: {err})" if err is not None else f" (перед: {url})"
         return ISSBlockedError(
@@ -375,7 +399,7 @@ class ISSClient:
         """Любой успешный ответ сбрасывает счётчик circuit breaker'а."""
         self._consecutive_failures = 0
 
-    def _note_failure(self, url: str, err: Exception | None) -> None:
+    def _note_failure(self, url: str, err: BaseException | None) -> None:
         """Фиксирует полный провал одного запроса (все ретраи исчерпаны).
 
         После CIRCUIT_FAILURES провалов подряд поднимает ISSBlockedError; дальнейшие
@@ -384,6 +408,28 @@ class ISSClient:
         self._consecutive_failures += 1
         if self._consecutive_failures >= self.circuit_failures:
             raise self._blocked_error(url, err)
+
+    def _fetch(self, url: str) -> tuple[int, Any, bytes]:
+        """Один HTTP GET без ретраев и без разбора JSON.
+
+        Транспорт: requests.Session (keep-alive, пул соединений) или urllib-fallback.
+        Возвращает (status, headers, body); HTTP-статусы ошибками не бросает — политика
+        ретраев, бэкоффа и circuit breaker'а живёт в get_json. Сетевые исключения
+        (URLError/RequestException/Timeout) пробрасывает вызывающему.
+        """
+        if self._session is not None:
+            resp = self._session.get(url, timeout=self.timeout, verify=self._verify)
+            return resp.status_code, resp.headers, resp.content
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self.ssl_context) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except Exception:  # noqa: BLE001 — тело ошибки не критично, важен статус
+                body = b""
+            return e.code, e.headers or {}, body
 
     def get_json(self, path: str, params: dict | None = None, retries: int | None = None, raw: bool = False) -> dict:
         """GET одного эндпоинта ISS с пейсингом, ретраями, джиттер-бэкоффом и circuit breaker'ом.
@@ -403,25 +449,34 @@ class ISSClient:
                 url = head + ".json" + (sep + qs if sep else "")
         if self._consecutive_failures >= self.circuit_failures:
             raise self._blocked_error(url, None)   # fail-fast: breaker уже сработал, в сеть не ходим
-        last_err: Exception | None = None
+        net_errors: tuple[type[BaseException], ...] = (urllib.error.URLError, TimeoutError, ConnectionError)
+        if requests is not None:
+            net_errors = net_errors + (requests.RequestException,)
+        last_err: BaseException | None = None
+        wait_s = 0.0
         for attempt in range(retries):
             self._throttle()
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-                with urllib.request.urlopen(req, timeout=self.timeout, context=self.ssl_context) as resp:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                self._note_success()
-                return payload
-            except urllib.error.HTTPError as e:
-                # 429/5xx — ретраи с бэкоффом; прочие 4xx — ошибка запроса, без ретраев
-                if e.code < 500 and e.code != 429:
-                    raise
-                last_err = e
-                retry_after = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
-                wait_s = self._backoff_wait(attempt, retry_after)
-            except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as e:
+                status, headers, body = self._fetch(url)
+            except net_errors as e:
                 last_err = e
                 wait_s = self._backoff_wait(attempt, None)
+            else:
+                if status == 429 or status >= 500:
+                    # 429/5xx — ретраи с бэкоффом (Retry-After уважаем дословно)
+                    last_err = RuntimeError(f"HTTP {status}")
+                    wait_s = self._backoff_wait(attempt, _parse_retry_after(headers.get("Retry-After") if headers else None))
+                elif status >= 400:
+                    raise RuntimeError(f"ISS HTTP {status}: {url}")   # прочие 4xx — ошибка запроса, без ретраев
+                else:
+                    try:
+                        payload = json.loads(body.decode("utf-8"))
+                    except (ValueError, UnicodeDecodeError) as e:
+                        last_err = e
+                        wait_s = self._backoff_wait(attempt, None)
+                    else:
+                        self._note_success()
+                        return payload
             if attempt < retries - 1:
                 log.debug("ISS %s: попытка %d неудачна (%s), пауза %.0f c", path, attempt + 1, last_err, wait_s)
                 time.sleep(wait_s)
@@ -429,7 +484,7 @@ class ISSClient:
         raise RuntimeError(f"ISS недоступен после {retries} попыток: {url} ({last_err})")
 
     def get_paginated(self, path: str, params: dict | None = None,
-                      prefer: list[str] | None = None) -> dict[str, list]:
+                      prefer: list[str] | None = None) -> dict[str, dict[str, Any]]:
         """Исторические эндпоинты отдают максимум 100 строк на страницу; склеиваем по cursor.
 
         Возвращает {имя_блока: {"columns": [...], "data": [[...], ...]}} (как в ответе ISS).
@@ -484,6 +539,7 @@ class ISSClient:
             if total is None and len(block["data"]) < PAGE_SIZE:
                 break           # курсора нет, а страница короткая — дальше пусто
             start += len(block["data"])
+        assert block_name is not None  # ordered непуст — блок выбран на первой странице
         return {block_name: {"columns": cols or [], "data": rows}}
 
     def try_paths(self, paths: list[str], params: dict | None = None,
@@ -596,6 +652,8 @@ def parse_option_code(code: str, trade_date: str | date | None = None) -> dict[s
     m = OPT_FULL_RE.match(raw)
     if m:
         asset, kind_l, dd, mm, yy, cp, ex, strike = m.groups()
+        kind: str | None
+        style: str | None
         kind, style = ("premium", "european") if kind_l == "P" else ("margined_futures",
                                                                       "american" if ex == "A" else "european")
         return {"underlying_asset": asset, "callput": "CALL" if cp == "C" else "PUT",
@@ -627,7 +685,8 @@ def parse_option_code(code: str, trade_date: str | date | None = None) -> dict[s
         ydig = re.search(r"(\d)$", base)
         year = _resolve_year(int(ydig.group(1)), ref, month) if ydig else _resolve_year(0, ref, month)
         kind, style = OPT_SETTLE_LETTER.get(settle_l, (None, None)) if settle_l else (None, None)
-        return {"underlying_asset": asset or re.match(r"^[A-Za-z]+", base).group(0),
+        lead = re.match(r"^[A-Za-z]+", base)
+        return {"underlying_asset": asset or (lead.group(0) if lead else base),
                 "callput": "CALL" if month_l <= "L" else "PUT",
                 "strike": float(strike_s.replace(",", ".")),
                 "expiration_date": _approx_expiry(year, month, settle_l, None),
@@ -638,8 +697,8 @@ def parse_option_code(code: str, trade_date: str | date | None = None) -> dict[s
     m = OPT_LEGACY_RE.match(raw)
     if m:
         base, kind_s = m.groups()
-        return {**empty, "underlying_asset": re.match(r"^[A-Za-z]+", base).group(0)
-                if re.match(r"^[A-Za-z]+", base) else None,
+        lead = re.match(r"^[A-Za-z]+", base)
+        return {**empty, "underlying_asset": lead.group(0) if lead else None,
                 "callput": kind_s, "strike": _strike_from_tail(base), "code_format": "legacy"}
 
     m = OPT_UNVERIFIED_RE.match(raw)
@@ -1816,7 +1875,7 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
             target_meeting = exp_d      # KK экспирируется в плановую дату заседания
         else:
             target_meeting = next_meeting
-        prev_raw = prev.get(secid.upper())
+        prev_raw: Any = prev.get(secid.upper())
         prev_settle = float(prev_raw) if pd.notna(prev_raw) else float("nan")
         settle_change = settle - prev_settle if pd.notna(settle) and pd.notna(prev_settle) else float("nan")
         if fam == "keyrate":
@@ -1829,7 +1888,7 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
         index_change = settle_change if fam == "ruonia_index" else float("nan")
         index_return = (settle / prev_settle - 1.0) * 100.0 \
             if fam == "ruonia_index" and pd.notna(settle) and pd.notna(prev_settle) and prev_settle > 0 else float("nan")
-        fwd = rf_fwd.get(secid.upper(), {}) if fam == "ruonia_index" else {}
+        fwd_info: dict[str, Any] = rf_fwd.get(secid.upper(), {}) if fam == "ruonia_index" else {}
         out_rows.append({
             "trade_date": trade_d.isoformat(), "secid": secid,
             "shortname": r.get("shortname") if pd.notna(r.get("shortname")) else "",
@@ -1839,12 +1898,12 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
             "expiration_date": exp_d.isoformat() if exp_d else "",
             "last_trade_date": str(r.get("last_trade_date"))[:10] if pd.notna(r.get("last_trade_date")) else "",
             "implied_rate": implied,
-            "implied_ruonia_fwd_pct": fwd.get("implied_ruonia_fwd_pct", float("nan")),
-            "fwd_period_start": fwd.get("fwd_period_start", ""), "fwd_period_end": fwd.get("fwd_period_end", ""),
-            "days_between": fwd.get("days_between", float("nan")),
-            "ruonia_fwd_rr_avg": fwd.get("ruonia_fwd_rr_avg", float("nan")),
-            "ruonia_fwd_diff_pp": fwd.get("ruonia_fwd_diff_pp", float("nan")),
-            "ruonia_fwd_crosscheck_flag": bool(fwd.get("ruonia_fwd_crosscheck_flag", False)),
+            "implied_ruonia_fwd_pct": fwd_info.get("implied_ruonia_fwd_pct", float("nan")),
+            "fwd_period_start": fwd_info.get("fwd_period_start", ""), "fwd_period_end": fwd_info.get("fwd_period_end", ""),
+            "days_between": fwd_info.get("days_between", float("nan")),
+            "ruonia_fwd_rr_avg": fwd_info.get("ruonia_fwd_rr_avg", float("nan")),
+            "ruonia_fwd_diff_pp": fwd_info.get("ruonia_fwd_diff_pp", float("nan")),
+            "ruonia_fwd_crosscheck_flag": bool(fwd_info.get("ruonia_fwd_crosscheck_flag", False)),
             "current_key_rate": current_key, "current_ruonia": current_ruonia,
             "spread_implied_vs_current": spread,
             "days_to_expiration": float((exp_d - trade_d).days) if exp_d else float("nan"),
@@ -1902,7 +1961,6 @@ def _update_prev_rate_settle(prev: dict[str, float], futures: pd.DataFrame | Non
 # Ответ — вложенный XML-датасет: KeyRate -> <KR><DateMet/><Rate/></KR> (только даты смены ставки),
 # Ruonia -> <ro><DateMet/><ruo/></ro> (рабочие дни). Формы полей сверены с открытой
 # библиотекой cbrapi (mbk-dev/cbrapi), парсер покрыт фикстурами ниже в selftest.
-import xml.etree.ElementTree as ET
 
 CBR_SOAP_URL = "https://www.cbr.ru/DailyInfoWebServ/DailyInfo.asmx"
 CBR_NS = "http://web.cbr.ru/"
@@ -1951,7 +2009,7 @@ class CBRClient:
     def __init__(self, timeout: int = 30, retries: int = 3):
         """Клиент SOAP Банка России: таймаут одного вызова и число ретраев."""
         self.timeout, self.retries = timeout, retries
-        self._by_date: dict[str, dict[str, float]] = {}
+        self._by_date: dict[str, dict[str, float | None]] = {}
         self._span: tuple[str, str] | None = None
 
     def _call(self, method: str, d0: str, d1: str) -> str:
@@ -2592,7 +2650,7 @@ def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
             reasons.append("нет страйка/стороны")
         bid, ask = d.get("best_bid"), d.get("best_ask")
         mid = (bid + ask) / 2 if pd.notna(bid) and pd.notna(ask) and bid > 0 and ask > 0 else float("nan")
-        ivs = {"iv_bid": None, "iv_ask": None, "iv_mid": None, "iv_settle": None}
+        ivs: dict[str, float | None] = {"iv_bid": None, "iv_ask": None, "iv_mid": None, "iv_settle": None}
         greeks = {"delta": float("nan"), "gamma": float("nan"), "vega": float("nan"), "theta": float("nan")}
         if not reasons and F and not pd.isna(F) and T:
             for key, px in [("iv_bid", bid), ("iv_ask", ask), ("iv_mid", mid),
@@ -2948,8 +3006,12 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     _write_report(out_dir, report)
 
 
-def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
-    """Live-прогон: один одновременный срез досок (statistics + option-calc); каденцию между запусками задаёт внешний планировщик."""
+def _live_snapshot_once(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
+    """Один live-срез досок (statistics + option-calc) «прямо сейчас»; партиции — на сегодня.
+
+    Каденцию между срезами задаёт вызывающий: внешний планировщик (single-shot) или
+    _live_daemon (--live-loop) с персистентным пейсингом.
+    """
     out_dir = Path(args.out)
     now = _now_msk()
     ds = now.date().isoformat()
@@ -3006,6 +3068,99 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
         _report_row(report, ds, "rates", rates_row)
     _write_report(out_dir, report)
 
+
+def _live_state_path(out_dir: Path) -> Path:
+    """Файл состояния live-демона (<out>/.live_state.json): время последнего цикла.
+
+    Персистентный пейсинг: интервал между циклами выдерживается и после рестарта
+    процесса — демон не может случайно «постучаться» к ISS чаще разрешённого.
+    """
+    return Path(out_dir) / ".live_state.json"
+
+
+def _live_state_read(out_dir: Path) -> dict:
+    """Читает состояние демона; битый/отсутствующий файл — пустое состояние (не падаем)."""
+    try:
+        return json.loads(_live_state_path(out_dir).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 — состояние не должно ронять демон
+        return {}
+
+
+def _live_state_write(out_dir: Path, state: dict) -> None:
+    """Пишет состояние демона атомарно (tmp + os.replace), как партиции данных."""
+    path = _live_state_path(out_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _live_daemon(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
+    """Цикл live-демона: срез -> пауза по расписанию состояния -> повтор.
+
+    Пауза между циклами — не менее ``live_interval_s`` от старта прошлого цикла
+    (с учётом простоя до рестарта процесса, по .live_state.json). После сигналов
+    троттлинга — ISSBlockedError из среза или исчерпанный счётчик провалов клиента
+    (коллекторы могут проглотить исключение) — пауза BLOCK_COOLDOWN_S (15 мин),
+    счётчик breaker'а сбрасывается, демон продолжается: бан не умирает процесс,
+    а ставит его на выдержку. Завершение — по ``live_cycles`` (0 = бесконечно)
+    или Ctrl-C; партиции атомарны, дублей не будет в любом случае.
+    """
+    out_dir = Path(args.out)
+    interval = max(0.0, float(getattr(args, "live_interval_s", 60) or 0))
+    max_cycles = int(getattr(args, "live_cycles", 0) or 0)
+    state = _live_state_read(out_dir)
+    cycle = 0
+    while max_cycles <= 0 or cycle < max_cycles:
+        last_ts = float(state.get("last_cycle_ts") or 0.0)
+        if last_ts:
+            wait = interval - (time.time() - last_ts)
+            if wait > 0:
+                log.info("live-демон: пауза по расписанию %.0f c (min cycle %.0f c)", wait, interval)
+                time.sleep(wait)
+        state["last_cycle_ts"] = time.time()
+        _live_state_write(out_dir, state)
+        cycle += 1
+        log.info("live-демон: цикл %d%s", cycle, f"/{max_cycles}" if max_cycles else "")
+        blocked = False
+        try:
+            _live_snapshot_once(client, args, config)
+        except ISSBlockedError as e:
+            log.warning("live-демон: %s", e)
+            blocked = True
+        except KeyboardInterrupt:
+            log.info("live-демон: остановлен оператором на цикле %d", cycle)
+            return
+        if client._consecutive_failures >= client.circuit_failures:
+            blocked = True   # коллекторы могли проглотить ISSBlockedError — проверяем счётчик
+        if blocked:
+            state["blocks"] = int(state.get("blocks") or 0) + 1
+            _live_state_write(out_dir, state)
+            log.warning("live-демон: похоже на троттлинг ISS (блок %d) — пауза %.0f мин",
+                        state["blocks"], BLOCK_COOLDOWN_S / 60)
+            try:
+                time.sleep(BLOCK_COOLDOWN_S)
+            except KeyboardInterrupt:
+                log.info("live-демон: остановлен оператором во время паузы")
+                return
+            client._consecutive_failures = 0   # после кулдауна начинаем с чистого счётчика
+            continue
+        state["blocks"] = 0
+        _live_state_write(out_dir, state)
+    log.info("live-демон: выполнено циклов %d, завершение по лимиту", cycle)
+
+
+def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
+    """Live-режим: single-shot по умолчанию; с --live-loop — демон (_live_daemon).
+
+    Single-shot — один срез на вызов (каденцию задаёт внешний планировщик — cron).
+    Демон — циклы с персистентным пейсингом и авто-кулдауном после троттлинга;
+    состояние в <out>/.live_state.json переживает рестарт процесса.
+    """
+    if not getattr(args, "live_loop", False):
+        _live_snapshot_once(client, args, config)
+        return
+    _live_daemon(client, args, config)
 
 
 def _write_report(out_dir: Path, report: list[dict]) -> None:
@@ -3282,7 +3437,7 @@ def selftest() -> None:
                                  5 if liquid else 0])
             return cols, rows
 
-        def get_json(self, path, params=None, retries=None, **kw):
+        def get_json(self, path, params=None, retries=None, **kw):  # type: ignore[override]
             """Фейковый get_json: canned-ответы ISS по путям (справочники, серии, statistics-доска, option-calc, RVI)."""
             p = path.strip("/")
             if "option-calc" in p:
@@ -3364,7 +3519,7 @@ def selftest() -> None:
             tables=["options", "futures", "spot", "rvi", "rates", "rates_implied"],
             assets=None, rates_csv=None, rvi_csv=None, cbr_meetings_csv=None,
             no_iv=False, no_cbr=True, force=True, _cbr_cache=None)
-        run_eod(_FakeISS(), sargs, {})
+        run_eod(_FakeISS(), sargs, {})  # type: ignore[arg-type]
         root = Path(td)
         opt_files = list(root.glob("options_snapshot/date=2025-06-02/*/*.parquet"))
         iv_files = list(root.glob("iv_snapshot/date=2025-06-02/*/*.parquet"))
@@ -3433,7 +3588,7 @@ def selftest() -> None:
                 return {"boards": {"columns": ["BOARDID"], "data": [["SNDX"], ["RTSI"]]}}
             return {}
     _diag_client = _DiagFake()
-    _diag_client.get_json_real = _DiagFake.get_json
+    _diag_client.get_json_real = _DiagFake.get_json  # type: ignore[method-assign]
     _orig_try = ISSClient.try_paths
     _found = []
     def _fake_try(self, paths, params=None, prefer=None):
@@ -3441,10 +3596,10 @@ def selftest() -> None:
         _found.append(list(paths))
         return paths[0], {}
     try:
-        ISSClient.try_paths = _fake_try
+        ISSClient.try_paths = _fake_try  # type: ignore[method-assign]
         _path = diagnose_rvi_path(_diag_client)
     finally:
-        ISSClient.try_paths = _orig_try
+        ISSClient.try_paths = _orig_try  # type: ignore[method-assign]
     assert _path == "history/engines/stock/markets/index/securities/RVI", _path
     assert any("boards/SNDX/securities/RVI" in p for p in _found[0]), _found
 
@@ -3460,12 +3615,13 @@ def selftest() -> None:
         assert 0.0 <= _w <= min(RETRY_CAP_S, RETRY_BASE_S * 2 ** _att), (_att, _w)
     from unittest.mock import patch as _patch
     _calls = {"n": 0}
-    def _boom(*a, **k):
-        """Заглушка urlopen в тесте circuit breaker: всегда таймаут, счётчик вызовов — в замыкании."""
+    def _boom_fetch(url):
+        """Заглушка транспорта breaker-теста: всегда сетевой таймаут, считаем вызовы."""
         _calls["n"] += 1
         raise urllib.error.URLError("timed out")
     _bc = ISSClient(min_interval=0.0, retries=2, circuit_failures=3, timeout=1)
-    with _patch.object(urllib.request, "urlopen", _boom), _patch.object(time, "sleep", lambda *_a: None):
+    _bc._fetch = _boom_fetch  # type: ignore[method-assign]
+    with _patch.object(time, "sleep", lambda *_a: None):
         for _i in range(2):
             try:
                 _bc.get_json("engines")
@@ -3484,6 +3640,33 @@ def selftest() -> None:
         except ISSBlockedError:
             pass
         assert _calls["n"] == 6, _calls          # fail-fast: в сеть больше не ходили
+
+    # --- live-демон: циклы + состояние, кулдаун после троттлинга ---
+    with tempfile.TemporaryDirectory() as td:
+        dargs = _types.SimpleNamespace(
+            out=td, tables=["options", "futures"], assets="Si", rates_csv=None, rvi_csv=None,
+            cbr_meetings_csv=None, no_iv=False, no_cbr=True, force=True, _cbr_cache=None,
+            live_loop=True, live_interval_s=0.0, live_cycles=2)
+        run_live(_FakeISS(), dargs, {})  # type: ignore[arg-type]
+        _st = json.loads((Path(td) / ".live_state.json").read_text(encoding="utf-8"))
+        assert _st.get("last_cycle_ts"), _st
+        assert list(Path(td).glob("options_snapshot/date=*/*/*.parquet")), "демон должен писать партиции"
+    _sleeps: list[float] = []
+    _orig_snap = globals()["_live_snapshot_once"]
+    _snap_calls = {"n": 0}
+    def _snap_raise(client_, args_, config_):
+        """Снимок, который всегда упирается в троттлинг (для проверки кулдауна демона)."""
+        _snap_calls["n"] += 1
+        raise ISSBlockedError("тест: троттлинг")
+    with tempfile.TemporaryDirectory() as td:
+        dargs2 = _types.SimpleNamespace(out=td, live_loop=True, live_interval_s=0.0, live_cycles=1)
+        globals()["_live_snapshot_once"] = _snap_raise
+        try:
+            with _patch.object(time, "sleep", lambda s_: _sleeps.append(s_)):
+                run_live(_FakeISS(), dargs2, {})  # type: ignore[arg-type]
+        finally:
+            globals()["_live_snapshot_once"] = _orig_snap
+        assert _snap_calls["n"] == 1 and BLOCK_COOLDOWN_S in _sleeps, (_snap_calls, _sleeps)
 
     print("selftest OK")
 
@@ -3513,6 +3696,12 @@ def main() -> None:
                     help="пауза между запросами ISS, с (по умолчанию MOEX_ISS_MIN_INTERVAL_S или 1.0)")
     ap.add_argument("--circuit-failures", type=int, default=None,
                     help="стоп прогона после N подряд недоступных запросов ISS (по умолчанию 3)")
+    ap.add_argument("--live-loop", action="store_true",
+                    help="live-демон: циклы снимков с персистентным пейсингом (состояние в <out>/.live_state.json)")
+    ap.add_argument("--live-interval-s", type=float, default=60.0,
+                    help="минимальный интервал между циклами live-демона, с (по умолчанию 60)")
+    ap.add_argument("--live-cycles", type=int, default=0,
+                    help="число циклов live-демона; 0 = бесконечно (до Ctrl-C)")
     ap.add_argument("--selftest", action="store_true", help="офлайн-проверка парсеров и фильтров")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()

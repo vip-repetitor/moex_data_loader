@@ -9,6 +9,8 @@ on:
       - moex_ivs_collector.py
       - ddpm_ivs_dataset_spec.yaml
       - requirements.txt
+  schedule:
+    - cron: "0 6 * * 1"   # еженедельная диагностика канала GitHub→ISS (гибрид: Actions = пробы)
   workflow_dispatch:
     inputs:
       eod_date:
