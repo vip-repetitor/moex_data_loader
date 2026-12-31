@@ -1,248 +1,121 @@
-# MOEX IVS collector
+# Сборщик данных MOEX ISS для датасета DDPM поверхности подразумеваемой волатильности (IVS)
 
-Сборщик данных с Московской биржи (MOEX ISS) для датасета обучения DDPM-генератора
-поверхности подразумеваемой волатильности. Схема полей и таблиц — в
-`ddpm_ivs_dataset_spec.yaml`, движок — `moex_ivs_collector.py` (один файл, Python 3.10+,
-зависимости: pandas, pyarrow, PyYAML; сеть — только stdlib `urllib`, решатель IV — собственная
-реализация без scipy).
+`moex_ivs_collector.py` собирает дневные (EOD) и внутридневные (live) данные с ISS Московской биржи
+по схеме [`ddpm_ivs_dataset_spec.yaml`](ddpm_ivs_dataset_spec.yaml) и пишет партиции parquet
+`data/raw/{таблица}/date=YYYY-MM-DD/` (+ `run_report.csv`). Зависимости: `requests`, `pandas`, `pyarrow`
+(опционально `scipy` для солвера — без него работает бисекция).
 
 ## Быстрый старт
 
 ```bash
 pip install -r requirements.txt
-python moex_ivs_collector.py --selftest          # офлайн-тесты + smoke на фейковом ISS
+python moex_ivs_collector.py --selftest
 
-# EOD за месяц (все таблицы + iv_snapshot), партиции data/raw/{таблица}/date=YYYY-MM-DD/
-python moex_ivs_collector.py --from 2025-06-02 --till 2025-06-30
+# ставки: свой CSV (date,ruonia,key_rate) — приоритетнее CBR SOAP
+python moex_ivs_collector.py --mode eod --from 2025-06-02 --till 2025-06-30 \
+    --rates-csv rates.csv --rvi-csv rvi.csv
 
-# только Si и RTS-опционы (параметр assetcode к истории / assets= к live-доске)
-python moex_ivs_collector.py --from 2025-06-02 --till 2025-06-30 --assets Si,RTS
-
-# live-срез в 18:30 мск (до вечернего клиринга), опционы+фьючерсы+IV одним прогоном
-python moex_ivs_collector.py --mode live --tables options,futures,iv
+# добор пропущенных символов (per-symbol, не основной режим EOD):
+python moex_ivs_collector.py --repair --repair-secids Si80000BF5,Si85000BR5 \
+    --from 2025-06-02 --till 2025-06-30
 ```
 
-Таблицы на выходе: `options_snapshot`, `options_snapshot_liquid`, `futures_snapshot`,
-`futures_snapshot_liquid`, `underlying_spot`, `rates`, `rvi`, `iv_snapshot`,
-`iv_validity_mask` + сводка прогона `run_report.csv` в корне `--out`.
+## Подтверждённые эндпоинты и фактические колонки
 
-## Подтверждённые эндпоинты ISS и фактические колонки
+> `[П]` — подтверждено (docshub/ISS reference, OpenAPI option-calc, публичный клиент MOEX Options
+> Calculator API) или тестом в `--selftest`. `[К]` — кандидат (непроверенный); `[В]` — проверено
+> внешней верификацией заказчика от 31.12.2026 (live-колонки, `SETTLEPRICEDAY`, усечённость досок,
+> шаблон RVI). `[О]` — официальный SOAP ЦБ. В песочнице сетевой доступ к ISS отсутствует —
+> живое подтверждение `[В]` на первом прогоне обязательно (см. «Непроверено»).
 
-> **Честная оговорка про «живую проверку».** Среда, в которой дорабатывался сборщик,
-> не имеет egress к `iss.moex.com` и `www.cbr.ru` (TLS-соединение сбрасывается фаерволом
-> песочницы; разрешены только github.com/pypi.org). Поэтому ниже «подтверждено» означает:
-> путь/колонки взяты из опубликованных зеркал `columns.json` ISS и боевого открытого кода,
-> который этими путями пользуется каждый день — а не из личного HTTP-ответа автора правок.
-> Каждый путь помечен `[П]`/`[К]` в коде (константы у путей) и здесь. Прогнать живую проверку
-> на машине с доступом: `--selftest` не нужен, достаточно одного EOD-дня `--from X --till X`
-> и чтения `run_report.csv` + логов перебора кандидатов (`endpoint ...: работает`).
-
-### История (EOD)
-
-| Путь (относительно `https://iss.moex.com/iss/`) | Статус | Источник подтверждения |
+| Путь (относительно `https://iss.moex.com/iss/`) | Источник | Фактические колонки |
 |---|---|---|
-| `history/engines/futures/markets/options/securities?date=YYYY-MM-DD(&assetcode=...)&start=` | [П] | рабочий коллектор истории Si/RTS (moex-trading-desk, `docs/option_history.md` — 36 550 строк на 2024-07-15, пагинация курсором); зеркало колонок — go-moex-iss |
-| `history/engines/futures/markets/forts/securities?date=...` | [П] | тот же проект (пути читаются постранично); колонки TRADEDATE/OPEN/HIGH/LOW/CLOSE/SETTLEPRICE/VOLUME/OPENPOSITION |
-| `history/engines/stock/markets/index/securities/<SECID>?from=&till=` | [П] для IMOEX | опубликованный рабочий скрипт выгрузки индекса (buyhold.ru, 2026): тот же паттерн — см. RVI ниже |
+| `history/engines/futures/markets/options/securities?date=YYYY-MM-DD(&assetcode=…)&start=` | `[П]` EOD основной: одним запросом по дате пагинацией | `TRADEDATE, SECID, OPEN, HIGH, LOW, CLOSE, VALUE, VOLUME, OPENPOSITION, OPENPOSITIONVALUE, SETTLEPRICE, WAPRICE, SETTLEPRICEDAY, NUMTRADES`; bid/ask и IV/грек в истории нет `[О]` |
+| `history/engines/futures/markets/options/securities/{secid}?from=&till=` | обычная история ISS | только `--repair` (добор) |
+| `history/engines/futures/markets/forts/securities?date=…` | `[П][В]` | `SETTLEPRICE, SETTLEPRICE_RUB, HIGHBID, LOWOFFER, SWAPRATE, LASTTRADEDATE, NUMTRADES, VOLUME, VALUE, OPENPOSITION` |
+| `engines/futures/markets/options/boards/ROPD/securities.json?iss.only=securities,marketdata&iss.json=extended` + пагинация | `[В]` live-колонки (не менять) | securities: `SECID, SHORTNAME, OPTIONTYPE, STRIKE, CENTRALSTRIKE, LASTTRADEDATE, ASSETCODE, UNDERLYINGASSET, UNDERLYINGTYPE, UNDERLYINGSETTLEPRICE, SETTLEPRICE_CLR`; marketdata: `BID, OFFER, LAST, VOLTODAY, OPENPOSITION, NUMTRADES` |
+| `statistics/engines/futures/markets/options/assets/{asset}/optionboard` | `[В]` доска статистики | ближайшие серии, **с OI, без bid/offer/last**; точный набор колонок фиксируем в DEBUG-логе |
+| `apps/option-calc/v1/assets/{asset}/optionseries/{series}/optionboard` | `[П]` Options Calculator API (OpenAPI) | любая серия, `call/put: {secid, strike, bid, offer, last, delta, gamma, vega, theta, theorprice, theorprice_rub, volatility(%)}`; **без OI** |
+| `history/engines/stock/markets/index/securities/{SECID}?from=&till=` (IMOEX, поиск по `NAME=INDEX`) | `[П]` | `TRADEDATE, CLOSE, …` |
+| RVI: шаблон `[В]` — см. «Подтверждение RVI» ниже | `[В]`/`[К]` | кандидаты в `RVI_PATHS` |
+| `engines/futures/markets/options/securities/{secid}` (справочник) | `[П]` | `SECID, OPTIONTYPE, STRIKE, ASSETCODE, UNDERLYINGASSET, UNDERLYINGTYPE` (канонизация RTS→RI, CNY→CR, GOLD→GD, SBRF→SR, GAZR→GZ) |
+| `engines/futures/markets/forts/securities/{secid}` (справочник) | `[П]` | `SECID, SHORTNAME, ASSETCODE, LASTTRADEDATE` |
+| `engines/futures/markets/options/series.json` (справочник серий) model `[П]` | `SERIES_CODE, SERIES_TYPE, ASSET, EXPIRING_DATE, …` → `series_type` |
+| `DailyInfo.asmx` SOAP `KeyRate(d1,d2)` / `Ruonia(d1,d2)` | `[О]` | `<KR><DateMet/><Rate/></KR>`; `<ro><DateMet/><ruo/></ro>` — ставки в процентах |
 
-Фактические колонки истории опционов (блок `history`): `TRADEDATE, SECID, BOARDID, OPEN,
-LOW, HIGH, CLOSE, VALUE, VOLUME, OPENPOSITION, OPENPOSITIONVALUE, SETTLEPRICE, WAPRICE,
-SETTLEPRICEDAY, CHANGE, QTY, NUMTRADES`. Важно: объём — **`VOLUME`** (не VOLTODAY, это live),
-открытый интерес — **`OPENPOSITION`** (единственное число). `CLOSE` мапится в `last_price`.
-Bid/ask и IV/грек в истории нет (подтверждено пробами по годам 2006–2026 в цитируемом
-исследовании); `THEOR_PRICE` встречается только в самых свежих выдачах — код его пробует
-как кандидата (`load` в `theor_price`), при отсутствии даёт NaN.
+Live-доски merged в `_merge_live_boards`: **marketdata** — BID/OFFER/LAST/volume;
+**statistics optionboard** — OI ближайших серий; **option-calc** — греки, IV, theorprice,
+страйки любой серии. Заполняются только пустые ячейки базовой доски.
 
-### Справочники и live-доска
+Особенности реальных ответов, которые учитывает парсер:
 
-| Путь | Статус | Что отдаёт |
-|---|---|---|
-| `engines/futures/markets/options/securities?iss.only=securities,marketdata(&assets=ASSETCODE)` | [П] | два блока: `securities` + `marketdata`, склеиваются по SECID |
-| `engines/futures/markets/forts/securities?iss.only=securities,marketdata` | [П] | аналогично для фьючерсов |
-| `statistics/engines/futures/markets/options/series?asset_code=X(&series_type=Q)` | [П] | справочник серий (см. ниже); параметр `series_type=Q` используется рабочим кодом |
-| `history/engines/stock/markets/index/securities/RVI?from=&till=` | [П]-паттерн / [К]-для-RVI | история индекса, закрытие в `CLOSE` |
+- **Коды FORTS** (`Si72500BC4`): `{Asset}{Strike}[A|B|C]{месяц A–X: A–L call, M–X put}{цифра года}[недельная A–E][_YYYY]`.
+  Буква месяца — единственный надёжный признак call/put; `BL=PUT/BR=CALL` каркаса было неверно.
+  Каркасное `BL=PUT/BR=CALL` неверно. Парсер (`parse_option_code`) тестируется на реальных кодах
+  в `--selftest`; `series_type` из справочника серий приоритетнее эвристики.
+- Короткий и длинный виды кодов имеют разные правила суффиксов (недельные в длинном — буква после
+  D/C; суффикс `_YYYY` — год). Листание опционов за 2008 год: `Si22300I8_2008`.
 
-Колонки блока `securities` опционов (29 полей по зеркалу `columns.json?iss.only=securities`):
-`SECID, BOARDID, SHORTNAME, SECNAME, OPTIONTYPE (C/P), STRIKE, CENTRALSTRIKE,
-PREVSETTLEPRICE, DECIMALS, MINSTEP, LASTTRADEDATE, LASTDELDATE, PREVPRICE, STEPPRICE,
-LATNAME, IMNP/IMP/IMBUY/IMTIME, …fees…, ASSETCODE, UNDERLYINGASSET, UNDERLYINGTYPE
-(F=фьючерс/S=акции), UNDERLYINGSETTLEPRICE`. В живой доске дополнительно есть
-**`SETTLEPRICE_CLR`** (расчётная цена последнего клиринга) — используем как live-`settle_price`.
-Обратите внимание: колонок `CALLPUT`/`EXPIREDATE` в этом блоке **нет** — сторона берётся из
-`OPTIONTYPE`, экспирация — из `LASTTRADEDATE` (фолбэк `LASTDELDATE`).
+## Подтверждение RVI на первом живом прогоне
 
-Колонки блока `marketdata` опционов и фьючерсов: `SECID, BOARDID, BID, OFFER, SPREAD, OPEN,
-LOW, HIGH, LAST, QUANTITY, LASTCHANGE, SETTLEPRICE, NUMTRADES, VOLTODAY, VALTODAY, UPDATETIME,
-TIME, SYSTIME, OPENPOSITION, OICHANGE, …`. То есть лучший бид/аск — это **`BID`/`OFFER`**
-(не BESTBID/BESTASK). IV и грек в публичном `marketdata` по зеркалу `columns.json` отсутствуют —
-поля `iv_exchange/delta/…` в live останутся NaN, пока не появится платный опционный калькулятор;
-собственные греки считает IV-модуль. `0` в ценах live-доски трактуется как «нет котировки» → NaN.
-
-Справочник серий (`statistics/.../options/series`, блок `series`, строчные колонки):
-`name, expiration_date, option_on_spot, is_traded, central_strike, underlying_asset`
-(+ в выдаче может быть своя колонка типа серии — код её использует, если есть).
-`option_on_spot=1` — премиальный на спот, `0` — на фьючерс: это главный признак семейства.
-`series/{name}/securities` (secid, strike, is_traded) — путь для точечной проверки по серии,
-в массовом сборе не используем.
-
-### Что осталось непроверенным / кандидатами [К]
-
-- **RVI по имени**: паттерн индексной истории подтверждён для IMOEX, а публичный автор,
-  выгрузивший «всю историю RVI с 2014 года через MOEX ISS», подтверждает доступность RVI как
-  такового; конкретный SECID-путь `.../index/securities/RVI` из этой песочницы проверить было
-  нельзя. Второй кандидат — вариант с доской `boards/SNDX/securities/RVI`. Порядок: первый путь,
-  фолбэки, затем CSV `--rvi-csv` (колонки `date,rvi_value`). Кандидаты каркаса
-  (`analytics/RV1OH`, `statistics/.../volatility/indexes/RVI`) удалены как неподтверждённые.
-- **Непроверенные пути удалены** (ни одним источником не подтверждены): `derivative/optionsmarkets/options`
-  (live-кандидат каркаса), ISS-кандидаты RUONIA (см. ставки ниже), форвард-совместимый
-  формат кода опциона `{YYMMDD}{C|P}{страйк}` — оставлен в парсере последним фолбэком с явной
-  пометкой `unverified_legacy`, реальный формат приоритетнее.
-- **Спот-пути** кроме IMOEX (`boards/RTSI/securities/RTSI`, forex `boards/CETS/...`) — стандартный
-  паттерн ISS, но из песочницы не проверялись; сбой одного источника логируется и не валит прогон.
-- **Live-доска без параметра `assets=`** (вся доска одним запросом) — паттерн с `assets=` подтверждён
-  рабочим кодом; без фильтра попробуется в первую очередь при пустом `--assets`.
-- `assetcode=` к истории — встречено в рабочем коде, но массовый путь без него надёжнее по умолчанию.
-- TLS: `iss.moex.com` в ряде окружений отдаёт цепочку на российский Trusted Root CA —
-  если `requests`/urllib ругается на сертификат, положите CA в файл и задайте `MOEX_ISS_CA=/path/to/ca.pem`.
-
-## Парсер кодов инструментов
-
-Кодировка срочных контрактов — официальная страница MOEX «Спецификации кодов»
-(moex.com/a214). Краткий код опциона:
-
-```
-{префикс БА}{страйк}[K]{буква месяца A–X}{цифра года}[недельная A–E][_YYYY]
-   напр. Si72500BC4, RI120000BL5D, GD3600BX6, SR29000BA5D, GZ140CD6D
-```
-
-- Буква месяца кодирует **и месяц, и сторону**: A–L = CALL (янв–дек), M–X = PUT (янв–дек).
-  Поэтому суффиксы вида «BL/BR»: **BL = маржируемый декабрьский колл, BR = маржируемый
-  июньский пут** — «колл/пут»-суффиксов как таковых не существует; решает буква месяца
-  (в старом каркасе BL/BR трактовались наоборот — исправлено, тест закреплён).
-- Буква `K` типа расчётов: `B` = фьючерс/американский/маржируемый, `C` = спот/европейский/
-  премиальный, `A` = фьючерс/американский/уплата премии (≈ маржируемый для Black-76).
-  До ~2009 буквы `K` нет (`Si22300I8_2008`) — семейство тогда берётся из справочника/политики.
-  Суффикс `_YYYY` — переименование истёкшего кода после переиспользования (год — по дате сделки,
-  не по суффиксу).
-- Недельная буква: A–E = 1–5-я неделя месяца (четверг для фьючерсных, среда для премиальных).
-- Экспирация по коду — **приближение** (3-й четверг/среда месяца, для недельных — W-й день
-  недели; у серий на среду из-за «четвергового месяца» возможна ошибка в день): поле
-  `expiration_is_approx=True`. Точную дату всегда перекрывает справочник (`LASTTRADEDATE`
-  или справочник серий). Год по цифре разрешается относительно даты сделки
-  (ближайший год с этой цифрой, чья середина месяца не раньше сделки − 40 дней).
-- Фолбэки: длинный код SHORTNAME (`GAZPP220426CE140` → точная экспирация), устаревший
-  «с пробелом» (`GZRH6 25000BL`), легаси `{контракт}.CALL/.PUT` (страйк из хвоста ненадёжен).
-- Коды фьючерсов: `{префикс}{буква месяца F..Z}{цифра года}` (+ отрезаемый `_YYYY`);
-  без буквы месяца (`GMKR6`) экспирация неизвестна из кода. Канонизация активов для связей
-  опцион↔фьючерс: `RTS→RI, CNY→CR, GOLD→GD, SBRF→SR, GAZR→GZ` (ASSETCODE ≠ префикс SECID).
-
-## Серии: `series_type` и семейство контракта
-
-Приоритет определения (для каждой строки): справочник серий (`option_on_spot` и Q-выборка
-`series_type=Q`, матч по каноническому активу и точной дате экспирации) → буква `K`/длинный код
-→ недельная буква кода (только weekly) → эвристика «мар/июн/сен/дек = quarterly, ≤7 дней = weekly».
-Семейство `contract_kind`/`exercise_style` из справочника серий надёжнее любых словарей по активам:
-премиальные и маржируемые **одного** базового актива (например, SBER) живут в разных семьях
-и не должны попадать в один тензор — IV-модуль ведёт их разными моделями.
-
-## Модуль пересчёта IV (`iv_snapshot`)
-
-EOD-история ISS IV и грек не отдаёт. Считаем:
-
-- **Маржируемые (на фьючерс)** — Black-76 без дисконтирования (DF=1) по форварду `F`:
-  цена базового фьючерса той же серии в тот же торговый день (settle), фолбэки — паритет
-  `F = медиана(K + C − P)` по settle опционов той же серии, затем `UNDERLYINGSETTLEPRICE`.
-  Американскость — аппроксимация: биржевой settle уже модельная цена, Black-76 — стандартная
-  инверсия (как в открытом исследовательском коде).
-- **Премиальные (европейские, на спот)** — Black по форварду `F = S·exp((r−q)T)`,
-  `DF = exp(−rT)`, `q = 0` (дивиденды не моделируем — для акций это осознанное упрощение).
-  Спот `S`: `underlying_spot` (ключ `underlying_spot_ticker`, напр. `GAZP` при активе `GZ`)
-  или `UNDERLYINGSETTLEPRICE` live-доски. Ставка `r` — из таблицы `rates` (ключевая ЦБ,
-  иначе RUONIA), см. ниже.
-- Решатель: Ньютон по веге внутри бисеционной вилки `[1e-4, 5.0]`, ценовой `eps=1e-6`;
-  цена ниже внутренней стоимости → IV=NaN (арбитраж/протухшая цена).
-- Выход на строку: `iv_bid/iv_ask/iv_mid/iv_settle`, `iv_primary` (mid, если есть котировки,
-  иначе settle), дельта/гамма/вега/тета по `iv_primary`, `moneyness=ln(K/F)`, `dte`,
-  `forward/forward_source`, `rate_used/rate_source`, `invalid_reason`.
-- **Маска валидности** `cell_valid`: IV есть, `|delta| ∈ [0.05, 0.95]`, ликвиден по фильтрам
-  `data_quality`, `dte > 7` дней, не в карантине. Отдельная таблица `iv_validity_mask` —
-  широкая сетка `expiration_date × {CALL|PUT:страйк}` → 0/1 (derived_tensors.masks).
-- **Контроль качества / карантин**: если биржевая IV есть (или IV можно обратить из
-  `theor_price`), расхождение `|своя IV − биржевая| > 2 п.п.` → `iv_mismatch_flag=True`
-  и ячейка невалидна. В логе прогона — медианное расхождение в п.п. по активам
-  (критерий приёмки №2: медиана в пределах 2 п.п. там, где биржевая IV есть).
-
-## Синхронизация срезов и клиринги
-
-- EOD: опционы и фьючерсы берутся **за одну дату** (`?date=`), форвард серии — из того же дня;
-  согласованность пары «опцион—фьючерс» проверяется полем `forward_source` в `iv_snapshot`
-  и логом покрытия по дням.
-- Расписание клирингов срочного рынка (МСК): дневной **14:00–14:05**, вечерний **18:50–19:05**.
-  Live-срез по умолчанию в 18:30 — до вечернего клиринга: теорцена/IV ещё «дневные».
-  Фактическая фаза пишется в `snapshot_phase` (`morning_session`, `day_clearing`,
-  `day_session_after_clearing`, `evening_clearing`, `evening_session`, …).
-- Нюанс EOD: `SETTLEPRICE` истории — расчётная цена **вечернего** клиринга торгового дня,
-  поэтому `snapshot_basis=eod_history_evening_clearing_settle` при политике среза 18:30.
-  Бесплатные live-данные ISS задержаны на 15 минут — учитывайте при разметке времени среза.
-- В выходные/праздники дни честно помечаются в `run_report.csv` как пропущенные с причиной.
-
-## Ставки и RVI
-
-**Ставки (`rates`)**: публичный SOAP Банка России `DailyInfo.asmx` — методы
-`KeyRate(fromDate, ToDate)` и `Ruonia(fromDate, ToDate)` (документация: cbr.ru/development/dws).
-Ответ — датасет `<KR><DateMet/><Rate/></KR>` / `<ro><DateMet/><ruo/></ro>`; диапазон тянут один
-раз на прогон (не по дням), ключевая ставка — ffill по датам смены, RUONIA — ffill рабочих дней.
-Отключить: `--no-cbr`. Приоритетный источник при наличии — CSV (`--rates-csv`, колонки
-`date,ruonia,key_rate` в % годовых): CSV выгружается со страниц ЦБ
-«Динамика ставки RUONIA» и ключевой ставки (cbr.ru/hd_base). ISS-кандидатов RUONIA в коде больше нет.
-
-**RVI**: история индекса (с 18.11.2013), первый кандидат —
-`history/engines/stock/markets/index/securities/RVI?from=&till=`, значение `CLOSE`, диапазон
-загружается одним запросом на прогон. Fallback — `--rvi-csv` (`date,rvi_value`), который можно
-наполнить той же индексной историей при недоступности прямого пути (вне RU-доступа копий нет).
-
-## Надёжность сборщика
-
-- Ретраи с экспоненциальным бэкоффом (до 30 c), уважение к `Retry-After`, таймаут 30 c,
-  троттлинг ≥0.7 c между запросами, пагинация по курсору (`TOTAL`, защита от смены схемы).
-- **Идемпотентность**: партиция пишется во временный файл в том же каталоге и атомарно
-  переезжает `os.replace` — повтор за тот же день перезаписывает целиком, без дублей
-  (флаг `--force` оставлен для совместимости CLI).
-- Честное логирование: покрытие по активам и дням до/после фильтров
-  (`options_snapshot YYYY-MM-DD: N строк, ликвидных M`), в конце прогона — `run_report.csv`
-  (все таблицы × дни, статус и причина пропуска). Результаты перебора эндпоинтов-кандидатов
-  логируются по каждому пути.
-
-## Тесты и smoke
-
-`python moex_ivs_collector.py --selftest` (без сети и без scipy), внутри:
-парсеры на реальных SECID (`Si72500BC4`, `RI120000BL5D`, `GD3600BX6`, `SR29000BA5D`,
-`GZ140CD6D`, `GZ18000BL2/BX2`, `Si22300I8_2008`, длинный код, «с пробелом» BL/BR),
-Black-76 roundtrip IV↔цена (eps 1e-6) и премиальной схемы, греки/паритет,
-классификация серий, эпохи, фильтры ликвидности (дельта по модулю),
-парсер CBR-датасетов на реальных формах XML, и **офлайн smoke EOD за 2 дня на фейковом ISS**:
-партиции по датам/активам, покрытие до/после фильтров, медиана своей IV = заданной
-обменной модели (20%), невалидные неликвиды режутся маской.
-
-Живой месячный smoke (на машине с доступом к ISS, критерий приёмки №1–2):
+Публичного подтверждённого готового пути нет (grep по RVI/`option_on_spot` дал 0 совпадений;
+история с 2014 подтверждена независимой выгрузкой). Процедура из верификации заказчика:
 
 ```bash
-python moex_ivs_collector.py --from 2025-06-02 --till 2025-06-30 --assets Si,RTS
-python moex_ivs_collector.py --from 2025-06-02 --till 2025-06-30   # вся доска: ~36k строк опционов/день, учитывайте время пагинации
+python moex_ivs_collector.py --diagnose-rvi
 ```
 
-В логе `iv_snapshot <актив>: … медианное |своя-IV − IV биржи| = X п.п.` — при наличии
-биржевой IV в выдаче медиана должна быть ≤2 п.п. Из песочницы, где писался код, живой
-месячный прогон выполнить было нельзя (см. оговорку выше) — офлайн smoke покрывает
-конвейер целиком, живой прогон остаётся первым шагом на доступной машине.
+а) `securities/RVI` (description/extended) → engine/board;
+б) `engines/stock/markets/index/boards.json` → доски;
+в) проба истории `history/engines/stock/markets/index/boards/{board}/securities/RVI` и шаблонные кандидаты.
+Рабочий путь печатается в лог (и ставится первым в `RVI_PATHS`). До подтверждения — предпочитайте `--rvi-csv`.
 
-## Ограничения (осознанные)
+С **23.03.2026** действует новая методика RVI (непрерывный пересчёт блоками в течение всего дня,
+включая вечернюю сессию, а не два финальных расчёта): `rvi_methodology=new_continuous` с этой даты,
+`era=2026_rvi_new`; границу эпохи не смешивать в одном z-score. Разрыв конца марта 2026 — смена
+методики, а не ошибка.
 
-- EOD-история не содержит bid/ask: ликвидность в EOD — по сделкам/объёму/OI/settle;
-  спредовый фильтр работает только в live.
-- Справочник инструментов ISS — текущий: для истёкших серий историю обогащают парсер кода
-  и приближённая экспирация (`expiration_is_approx`), IV по таким сериям — с этой оговоркой.
-- Маржируемые опционы американские, Black-76 их досрочное исполнение не моделирует;
-  премиальные — без дивидендной доходности (q=0).
-- `UNDERLYINGSETTLEPRICE` может отличаться по времени от settle опционов (для нефти/золота —
-  до процентов) — поэтому основной форвард маржируемых берётся из фьючерса/паритета.
+## IV-модуль и критерий приёмки №2
+
+Black-76 для маржируемых (DF=1; форвард: settle фьючерса → паритет `K+C−P` → `UNDERLYINGSETTLEPRICE`),
+премиальная Black для спотов (`F=S·exp((r−q)T)`, q=0); решатель Ньютон+бисекция `[1e-4, 5.0]`, целевой `eps=1e-6`.
+Sem'и семейств не смешиваются в одну модель IV: тип сделки берётся из series/буквы K, затем
+`UNDERLYINGTYPE` справочника (слабая подсказка: у валютных премиальных ISS исторически отдавал F).
+
+Карантин: `iv_mismatch_flag` при |своя IV − биржевая| > 2 п.п.; **`suspicious_iv`** при
+|IV(`SETTLEPRICE`) − IV(`SETTLEPRICEDAY`)| > 2 п.п. — биржевой EOD-benchmarkом IV служит
+`SETTLEPRICEDAY` (теоретическая цена дневного клиринга). Критерий приёмки №2 в EOD теперь проверяем:
+лог «медианное |IV(settle) − IV(SETTLEPRICEDAY)|» по страйкам дня ≤ 2 п.п.
+
+`cell_valid`: IV есть, |delta|∈[0.05,0.95], ликвиден, dte>7, без карантина и suspicious.
+
+**Санити фьючерсов:** `is_quote_suspicious`, если `SETTLEPRICE ∉ [HIGHBID, LOWOFFER]`
+(дневной коридор). Разумно ли поднимать флаг для ликвидных фьючерсов [В] — проверим на живых данных.
+
+## Ставки ЦБ и сверка CSV↔API
+
+RUONIA/ключевая ставка: публичный SOAP ЦБ (`KeyRate`/`Ruonia`, диапазонный preload с ffill)
+или CSV `--rates-csv` (колонки `date,ruonia,key_rate`) — останется приоритетным. На первом живом
+прогоне цены API и CSV сверяются автоматически (`_compare_cbr_csv`): первое/последнее общее
+значение и средняя разница — поймает сдвиг дат/единиц.
+
+## Надёжность (как в ТЗ)
+
+Ретраи с экспоненциальным бэкоффом (try_paths пробует кандидатов), пагинация всех history
+(`start/limit` до пустой страницы), идемпотентная атомарная запись партиций (tmp+`os.replace`,
+готовые партиции не переписываются без `--force`), лог покрытия по активам/дням и `run_report.csv`
+(`skipped`-строки с причинами), `--force` для перезаписи.
+
+## Непроверено — подтвердить на первом живом прогоне
+
+- История фьючерсов: точные колонки `SETTLEPRICE_RUB, HIGHBID, LOWOFFER, SWAPRATE, LASTTRADEDATE` `[В]`.
+- Live-колонки `BID/OFFER, SETTLEPRICE, OPENPOSITION, NUMTRADES, VOLTODAY` `[В]` (не менять).
+- `CENTRALSTRIKE, UNDERLYINGASSET, UNDERLYINGSETTLEPRICE, UNDERLYINGTYPE` в live-securities `[В]`.
+- `SETTLEPRICEDAY` как бенчмарк IV [В]; EOD-месяц 2025-06 с медианой |своя IV − `SETTLEPRICEDAY`| ≤2 п.п. —
+  на машине с сетью (в песочнице egress к ISS закрыт: `curl` даёт HTTP 000).
+- Формат статистики optionboard (точный состав колонок — в DEBUG-логе) и устойчивость option-calc
+  к частичным отказам (форум MOEX фиксировал 503 в декабре 2026).
+- Путь истории RVI — процедурой `--diagnose-rvi` выше.
+- Что подразумевается под «разумной» санити is_quote_suspicious для ликвидных фьючерсов (e.g. settle
+  внутри коридора — норма; выход наружу — флаг).
+- SOAP ЦБ живьём ещё не вызывался.

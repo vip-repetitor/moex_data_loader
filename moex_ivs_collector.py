@@ -531,8 +531,19 @@ def contract_policy_of(asset: str | None, config: dict) -> tuple[str, str]:
     return DEFAULT_POLICY
 
 
+RVI_NEW_METHOD_DATE = "2026-03-23"   # новая редакция методики RVI: непрерывный пересчёт весь день
+
+
+def rvi_methodology(d: str) -> str:
+    """Методика RVI на дату: с 23.03.2026 — непрерывный пересчёт (включая вечернюю сессию);
+    ряды до/после не смешивать в одном z-score (граница эпохи — не ошибка данных)."""
+    return "new_continuous" if str(d)[:10] >= RVI_NEW_METHOD_DATE else "legacy"
+
+
 def era_of(d: str, config: dict) -> str:
     """Разметка эпох для стратификации сплитов (data_quality.epochs)."""
+    if str(d)[:10] >= RVI_NEW_METHOD_DATE:
+        return "2026_rvi_new"
     year = int(str(d)[:4])
     if year <= 2013:
         return "pre2014"
@@ -1122,6 +1133,53 @@ def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFram
     return pd.concat(frames, ignore_index=True)
 
 
+def diagnose_rvi_path(client: ISSClient, dry_date: str = "2025-06-02") -> str | None:
+    """Подтверждение пути истории RVI на живом прогоне (п.6 верификации):
+    a) securities/RVI — описание/extended (engine/board/борды из ответа);
+    b) engines/stock/markets/index/boards — список досок;
+    c) пробы истории по найденным доскам (и без доски), отчёт по каждому кандидату.
+    Возвращает рабочий относительный путь или None. Ничего не пишет на диск.
+    """
+    boards_found: list[str] = []
+    try:
+        js = client.get_json("securities/RVI", {"iss.only": "description", "iss.meta": "off"}, retries=2)
+        desc = js.get("description", {})
+        rows = desc.get("data", [])
+        kv = {str(r[0]): r[2] for r in rows if isinstance(r, (list, tuple)) and len(r) >= 3}
+        log.info("RVI description: ключи %s", ", ".join(sorted(kv)))
+        for k, v in kv.items():
+            if "BOARD" in k.upper():
+                boards_found.append(str(v))
+    except Exception as e:  # noqa: BLE001
+        log.info("RVI description недоступен: %s", e)
+    try:
+        js = client.get_json("securities/RVI", {"iss.json": "extended", "iss.meta": "off"}, retries=2)
+        bdf = block_to_df(js, prefer=["boards"])
+        if not bdf.empty and "BOARDID" in bdf.columns:
+            boards_found += [str(x) for x in bdf["BOARDID"].dropna().unique()]
+    except Exception as e:  # noqa: BLE001
+        log.info("RVI extended недоступен: %s", e)
+    try:
+        js = client.get_json("engines/stock/markets/index/boards", {"iss.meta": "off"}, retries=2)
+        bdf = block_to_df(js, prefer=["boards"])
+        if not bdf.empty and "BOARDID" in bdf.columns:
+            boards_found += [str(x) for x in bdf["BOARDID"].dropna().unique()]
+    except Exception as e:  # noqa: BLE001
+        log.info("список досок индексов недоступен: %s", e)
+    boards_found = [b for b in dict.fromkeys(boards_found) if b and b != "nan"]
+    log.info("RVI: найденные доски-кандидаты: %s", ", ".join(boards_found) or "(пусто)")
+    candidates = [INDEX_HISTORY_TMPL.format(secid="RVI")]
+    candidates += [f"history/engines/stock/markets/index/boards/{b}/securities/RVI" for b in boards_found]
+    candidates += [p for p in RVI_PATHS if p not in candidates]
+    path, _js = client.try_paths(candidates, {"from": dry_date, "till": dry_date}, prefer=["history"])
+    if path:
+        log.info("RVI: рабочий путь истории — %s (поставьте его первым в RVI_PATHS)", path)
+    else:
+        log.warning("RVI: рабочий путь не найден среди %s — используйте --rvi-csv", candidates)
+    return path
+
+
+
 def collect_rvi(client: ISSClient, d: str, rvi_csv: str | None = None,
                 cache: dict[str, float] | None = None) -> pd.DataFrame:
     """rvi_value на дату: история индекса RVI (CLOSE); fallback — CSV (date,rvi_value).
@@ -1130,7 +1188,8 @@ def collect_rvi(client: ISSClient, d: str, rvi_csv: str | None = None,
     """
     if cache is not None:
         if d in cache:
-            return pd.DataFrame([{"trade_date": d, "rvi_value": cache[d], "source_path": "range_cache"}])
+            return pd.DataFrame([{"trade_date": d, "rvi_value": cache[d], "source_path": "range_cache",
+                                  "rvi_methodology": rvi_methodology(d)}])
         return pd.DataFrame()
     if rvi_csv:
         rf = pd.read_csv(rvi_csv)
@@ -1140,16 +1199,16 @@ def collect_rvi(client: ISSClient, d: str, rvi_csv: str | None = None,
             row = rf[rf[col_d].astype(str).str[:10] == d]
             if len(row):
                 return pd.DataFrame([{"trade_date": d, "rvi_value": float(row[col_v].iloc[0]),
-                                      "source_path": f"csv:{rvi_csv}"}])
+                                      "source_path": f"csv:{rvi_csv}", "rvi_methodology": rvi_methodology(d)}])
     path, js = client.try_paths(RVI_PATHS, {"from": d, "till": d}, prefer=["history"])
     if path is None:
-        log.warning("RVI: ни один из эндпоинтов-кандидатов не ответил на %s; нужен --rvi-csv", d)
+        log.warning("RVI: ни один из эндпоинтов-кандидатов не ответил на %s; нужен --rvi-csv или --diagnose-rvi", d)
         return pd.DataFrame()
     df = block_to_df(js, prefer=["history"])
     val_col = pick(df, "CLOSE", "VALUE", "RVI", "LAST")
     out = pd.DataFrame({"trade_date": d,
                         "rvi_value": to_num(df[val_col]) if val_col else float("nan"),
-                        "source_path": path})
+                        "source_path": path, "rvi_methodology": rvi_methodology(d)})
     return out
 
 
@@ -1319,7 +1378,35 @@ def _maybe_cbr(args: argparse.Namespace, d0: str, d1: str) -> CBRClient | None:
         log.warning("ставки ЦБ недоступны (%s) — останется CSV (--rates-csv) или пустая таблица rates", e)
         return None
     args._cbr_cache = client
+    if getattr(args, "rates_csv", None) and Path(args.rates_csv).exists():
+        _compare_cbr_csv(client, args.rates_csv)
     return client
+
+
+def _compare_cbr_csv(client: CBRClient, rates_csv: str) -> None:
+    """Сверка первого живого прогона (п.7): API ЦБ против пользовательского CSV —
+    первое/последнее общие значения и средняя разница, чтобы поймать сдвиг дат/единиц."""
+    try:
+        rf = _load_rates_csv(rates_csv)
+    except Exception as e:  # noqa: BLE001
+        log.warning("сверка CSV ставок: %s", e)
+        return
+    for ours, theirs in (("ruonia", "ruonia"), ("cb_key_rate", "cb_key_rate")):
+        if theirs not in rf.columns:
+            continue
+        rows = []
+        for r in rf.itertuples(index=False):
+            d = r._asdict()
+            got = client.get(str(d.get("trade_date") or "")[:10])
+            if got and pd.notna(d.get(theirs)) and got.get(ours) is not None:
+                rows.append((str(d["trade_date"])[:10], float(d[theirs]), float(got[ours])))
+        if not rows:
+            log.info("сверка ставок %s: общих дат с CSV нет", ours)
+            continue
+        diffs = [abs(a - b) for _dt, a, b in rows]
+        log.info("сверка ставок %s vs CSV: дат %d, первая %s (API %.2f / CSV %.2f), последняя %s (API %.2f / CSV %.2f), средняя |diff| %.3f п.п.",
+                 ours, len(rows), rows[0][0], rows[0][2], rows[0][1], rows[-1][0], rows[-1][2], rows[-1][1],
+                 sum(diffs) / len(diffs))
 
 
 def load_rvi_range(client: ISSClient, d0: str, d1: str, rvi_csv: str | None) -> dict[str, float]:
@@ -2483,6 +2570,37 @@ def selftest() -> None:
     assert bf["delta"] == 0.5 and abs(bf["iv_exchange"] - 0.20) < 1e-9 and bf["theor_price"] == 102.0, bf
     assert bf["central_strike"] == 80000.0 and bf["underlying_type"] == "F", bf
 
+
+    # --- эпоха новой методики RVI и колонка methodology (п.6)
+    assert era_of("2026-03-20", {}) == "2026"
+    assert era_of("2026-03-23", {}) == "2026_rvi_new"
+    assert rvi_methodology("2026-03-22") == "legacy" and rvi_methodology("2026-03-24") == "new_continuous"
+
+    # --- diagnose RVI: description -> boards -> history (первые кандидаты на фейке)
+    class _DiagFake(ISSClient):
+        def get_json(self, path, params=None, retries=None, raw=False):
+            p = path.strip("/")
+            if p == "securities/RVI":
+                return {"description": {"columns": ["name", "title", "value"],
+                                         "data": [["SECID", "Код", "RVI"], ["BOARDID", "Доска", "SNDX"]]}}
+            if p == "engines/stock/markets/index/boards":
+                return {"boards": {"columns": ["BOARDID"], "data": [["SNDX"], ["RTSI"]]}}
+            return {}
+    _diag_client = _DiagFake()
+    _diag_client.get_json_real = _DiagFake.get_json
+    _orig_try = ISSClient.try_paths
+    _found = []
+    def _fake_try(self, paths, params=None, prefer=None):
+        _found.append(list(paths))
+        return paths[0], {}
+    try:
+        ISSClient.try_paths = _fake_try
+        _path = diagnose_rvi_path(_diag_client)
+    finally:
+        ISSClient.try_paths = _orig_try
+    assert _path == "history/engines/stock/markets/index/securities/RVI", _path
+    assert any("boards/SNDX/securities/RVI" in p for p in _found[0]), _found
+
     print("selftest OK")
 
 
@@ -2503,6 +2621,7 @@ def main() -> None:
     ap.add_argument("--no-iv", action="store_true", help="не считать iv_snapshot (Black-76)")
     ap.add_argument("--repair", action="store_true", help="добор per-symbol истории (from/till) по --repair-secids")
     ap.add_argument("--repair-secids", default=None, help="SECID через запятую для --repair")
+    ap.add_argument("--diagnose-rvi", action="store_true", help="найти рабочий путь истории RVI (a/b/c) и выйти")
     ap.add_argument("--force", action="store_true", help="совместимость: партиции и так перезаписываются атомарно")
     ap.add_argument("--selftest", action="store_true", help="офлайн-проверка парсеров и фильтров")
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -2527,6 +2646,9 @@ def main() -> None:
         ctx = ssl.create_default_context(cafile=ca_bundle)
         client_kwargs["ssl_context"] = ctx
     client = ISSClient(**client_kwargs)
+    if args.diagnose_rvi:
+        diagnose_rvi_path(client)
+        return
     if args.repair:
         if not args.repair_secids:
             ap.error("--repair требует --repair-secids SEC1,SEC2,...")
