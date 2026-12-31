@@ -208,7 +208,7 @@ OPTIONS_SCHEMA = [
     "contract_kind", "exercise_style",
     "best_bid", "best_ask", "last_price", "last_trade_time", "theor_price", "iv_exchange",
     "delta", "gamma", "vega", "theta", "num_trades", "volume_today", "open_positions",
-    "settle_price", "underlying_settle_price", "snapshot_time", "snapshot_basis",
+    "settle_price", "underlying_settle_price", "underlying_spot_ticker", "snapshot_time", "snapshot_basis",
     "snapshot_phase", "era", "is_halted", "is_liquid", "iv_mismatch_flag", "dte", "is_near_expiry",
 ]
 FUTURES_SCHEMA = ["trade_date", "secid", "shortname", "best_bid", "best_ask", "last_price",
@@ -780,10 +780,14 @@ def _enrich_options(out: pd.DataFrame, directory: pd.DataFrame, series_dir: pd.D
         series_type_of(r.get("expiration_date"), trade_date_str, r.get("_weekly_letter"),
                        r.get("_series_type_hint")) for _, r in out.iterrows()]
 
-    # underlying_future из справочника — только для маржируемых (у премиальных там спот-актив)
+    # underlying_future из справочника — только для маржируемых (у премиальных там спот-актив:
+    # его сохраняем отдельно — ключ для спот-цены премиальных опционов, напр. GAZP при активе GZ)
+    out["underlying_spot_ticker"] = None
     if "_underlying_dir" in out.columns:
         m = (out["contract_kind"] == "margined_futures") & out["_underlying_dir"].notna()
         out.loc[m, "underlying_future"] = out.loc[m, "_underlying_dir"]
+        mp = (out["contract_kind"] == "premium") & out["_underlying_dir"].notna()
+        out.loc[mp, "underlying_spot_ticker"] = out.loc[mp, "_underlying_dir"]
 
     out["era"] = out["trade_date"].map(lambda t: era_of(str(t), config)) if "trade_date" in out else era_of(trade_date_str, config)
     drop = [c for c in out.columns if c.startswith("_")]
@@ -1163,6 +1167,313 @@ def collect_futures_live(client: ISSClient, config: dict, assetcodes: list[str] 
     return _finalize_futures(out)
 
 
+# ---------------------------------------------------------------- модуль пересчёта IV (Black-76 / Black-Scholes)
+# EOD-история ISS не отдаёт IV и греки. Считаем сами:
+#  - margined_futures (американские на фьючерс): Black-76 по форварду F без дисконтирования
+#    (DF=1; вариационная маржа — премии как таковой нет). Американскость в settle-ценах
+#    биржа уже учитывает своей моделью; Black-76 — стандартная аппроксимация, см. README.
+#  - premium (европейские на спот): та же формула по форварду F=S*exp((r-q)T) с дисконтом
+#    DF=exp(-rT); q=0 (дивидендная доходность не моделируется, для акций это оговорка README).
+# Решатель: Ньютон по веге внутри бисеционной вилки [1e-4, 5.0], ценовой eps=1e-6.
+import math
+
+IV_SIGMA_LO, IV_SIGMA_HI, IV_PRICE_EPS = 1e-4, 5.0, 1e-6
+IV_MISMATCH_PP = 0.02          # расхождение с биржевой IV > 2 п.п. -> карантин (data_quality)
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def _d1d2(F: float, K: float, T: float, sigma: float) -> tuple[float, float]:
+    v = sigma * math.sqrt(T)
+    d1 = (math.log(F / K) + 0.5 * v * v) / v
+    return d1, d1 - v
+
+
+def black_price(F: float, K: float, T: float, sigma: float, is_call: bool, discount: float = 1.0) -> float:
+    """Цена по Black-76 (discount=1 — маржируемые; discount=exp(-rT) и F=форвард — премиальные)."""
+    if F <= 0 or K <= 0 or T <= 0:
+        return float("nan")
+    if sigma <= 0:
+        return discount * max((F - K) if is_call else (K - F), 0.0)
+    d1, d2 = _d1d2(F, K, T, sigma)
+    if is_call:
+        return discount * (F * _norm_cdf(d1) - K * _norm_cdf(d2))
+    return discount * (K * _norm_cdf(-d2) - F * _norm_cdf(-d1))
+
+
+def black_greeks(F: float, K: float, T: float, sigma: float, is_call: bool,
+                 discount: float = 1.0, rate: float = 0.0) -> dict[str, float]:
+    """delta/gamma/vega/theta. theta — в пунктах в день (аннуализированная /365).
+
+    Для премиальных (discount<1) дельта здесь — по форварду F; дельта по споту в compute
+    пересчитывается отдельно (для call N(d1), put N(d1)-1 — без изменений, т.к. dF/dS=exp((r-q)T)
+    сокращается с дисконтом при q=0 ровно до этих выражений).
+    """
+    if sigma <= 0 or T <= 0 or F <= 0 or K <= 0:
+        return {"delta": float("nan"), "gamma": float("nan"), "vega": float("nan"), "theta": float("nan")}
+    d1, d2 = _d1d2(F, K, T, sigma)
+    v = sigma * math.sqrt(T)
+    delta = discount * (_norm_cdf(d1) if is_call else -_norm_cdf(-d1))
+    gamma = discount * _norm_pdf(d1) / (F * v)
+    vega = discount * F * _norm_pdf(d1) * math.sqrt(T)
+    theta_year = -discount * F * _norm_pdf(d1) * sigma / (2.0 * math.sqrt(T)) + rate * black_price(F, K, T, sigma, is_call, discount)
+    return {"delta": delta, "gamma": gamma, "vega": vega, "theta": theta_year / 365.0}
+
+
+def solve_iv(price: float, F: float, K: float, T: float, is_call: bool,
+             discount: float = 1.0, eps: float = IV_PRICE_EPS) -> float | None:
+    """IV из цены: Ньютон по веге + бисекция в вилке. None, если цены ниже внутренней
+    стоимости или выше цены при sigma=500% (арбитраж/протухшая котировка)."""
+    if price is None or any(pd.isna(x) for x in (price, F, K, T)) or F <= 0 or K <= 0 or T <= 0 or price <= 0:
+        return None
+    intrinsic = black_price(F, K, T, 0.0, is_call, discount)
+    if price <= intrinsic + 1e-12:
+        return None
+    lo, hi = IV_SIGMA_LO, IV_SIGMA_HI
+    f_lo = black_price(F, K, T, lo, is_call, discount) - price
+    f_hi = black_price(F, K, T, hi, is_call, discount) - price
+    if f_lo > 0 or f_hi < 0:
+        return None
+    sigma = 0.25 if lo < 0.25 < hi else (lo + hi) / 2
+    for _ in range(200):
+        px = black_price(F, K, T, sigma, is_call, discount)
+        diff = px - price
+        if abs(diff) <= eps or (hi - lo) < 1e-10:
+            return sigma
+        if diff > 0:
+            hi = sigma
+        else:
+            lo = sigma
+        d1, _ = _d1d2(F, K, T, sigma)
+        vega = discount * F * _norm_pdf(d1) * math.sqrt(T)
+        cand = sigma - diff / vega if vega > 1e-12 else (lo + hi) / 2
+        sigma = cand if lo < cand < hi else (lo + hi) / 2
+    return sigma if lo < sigma < hi else None
+
+
+def _parity_forwards(options: pd.DataFrame) -> dict[tuple, float]:
+    """Форвард из паритета маржируемых: F = медиана(K + C - P) по страйкам с обеими ценами settle.
+    Запасной путь, когда фьючерс той же серии в снимке отсутствует."""
+    out: dict[tuple, float] = {}
+    m = options[(options["contract_kind"] == "margined_futures") & options["settle_price"].notna()
+                & (options["settle_price"] > 0) & options["strike"].notna()]
+    if m.empty:
+        return out
+    for (asset, exp), g in m.groupby(["underlying_asset", "expiration_date"], dropna=False):
+        piv = g.pivot_table(index="strike", columns="callput", values="settle_price", aggfunc="first").dropna()
+        if len(piv) < 2 or "CALL" not in piv.columns or "PUT" not in piv.columns:
+            continue
+        und = g["underlying_settle_price"].median() if "underlying_settle_price" in g else float("nan")
+        fwd = piv.index.to_numpy() + piv["CALL"].to_numpy() - piv["PUT"].to_numpy()
+        if pd.notna(und) and und > 0:
+            keep = (piv.index.to_numpy() > 0.8 * und) & (piv.index.to_numpy() < 1.25 * und)
+            if keep.sum() >= 2:
+                fwd = fwd[keep]
+        out[(asset, exp)] = float(pd.Series(fwd).median())
+    return out
+
+
+def _futures_forward_map(futures: pd.DataFrame) -> dict[str, float]:
+    """SECID фьючерса -> цена форварда: settle (EOD) > середина BID/OFFER > LAST (live)."""
+    out: dict[str, float] = {}
+    if futures is None or futures.empty:
+        return out
+    for r in futures.itertuples(index=False):
+        d = r._asdict()
+        v = d.get("settle_price")
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            bid, ask = d.get("best_bid"), d.get("best_ask")
+            v = (bid + ask) / 2 if pd.notna(bid) and pd.notna(ask) and bid > 0 and ask > 0 else d.get("last_price")
+        if v is not None and not (isinstance(v, float) and pd.isna(v)) and v > 0:
+            out[str(d.get("secid"))] = float(v)
+    return out
+
+
+def _day_rate(rates_row: pd.DataFrame | None, config: dict) -> tuple[float, str]:
+    """Ставка для премиальных (десятичная доля): ключевая ЦБ > RUONIA > конфиг > 0."""
+    if rates_row is not None and not rates_row.empty:
+        r = rates_row.iloc[0]
+        for col in ("cb_key_rate", "ruonia"):
+            if col in rates_row.columns and pd.notna(r.get(col)):
+                return float(r[col]) / 100.0, col
+    return float((config or {}).get("discount_rate_default", 0.0)), "config_default"
+
+
+def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
+                        spot: pd.DataFrame | None, rates_row: pd.DataFrame | None,
+                        config: dict) -> pd.DataFrame:
+    """Таблица iv_snapshot: IV по bid/ask/mid/settle + дельта + маска cell_valid + карантин.
+
+    Форвард F: маржируемые — settle/котировка базового фьючерса той же серии (тот же торговый
+    день), fallback — паритет по settle тех же опционов; премиальные — спот из underlying_spot
+    (ключ underlying_spot_ticker, напр. GAZP) или UNDERLYINGSETTLEPRICE, F=S*exp(rT).
+    """
+    cols = ["trade_date", "secid", "underlying_asset", "underlying_future", "underlying_spot_ticker",
+            "callput", "strike", "expiration_date", "expiration_is_approx", "series_type",
+            "contract_kind", "exercise_style", "dte", "forward", "forward_source", "moneyness",
+            "rate_used", "rate_source", "settle_price", "best_bid", "best_ask", "mid_price",
+            "iv_bid", "iv_ask", "iv_mid", "iv_settle", "iv_primary", "iv_exchange", "theor_price",
+            "delta", "gamma", "vega", "theta", "iv_mismatch_flag", "is_liquid", "is_near_expiry",
+            "cell_valid", "invalid_reason", "snapshot_time", "snapshot_phase", "era"]
+    if options is None or options.empty:
+        return pd.DataFrame(columns=cols)
+    rate, rate_source = _day_rate(rates_row, config)
+    fwd_map = _futures_forward_map(futures)
+    parity = _parity_forwards(options)
+    spot_close: dict[str, float] = {}
+    if spot is not None and not spot.empty and "close" in spot.columns:
+        for r in spot.itertuples(index=False):
+            d = r._asdict()
+            if pd.notna(d.get("close")) and float(d["close"]) > 0:
+                spot_close[str(d.get("ticker"))] = float(d["close"])
+                canon = canonical_asset(d.get("ticker"))
+                if canon:
+                    spot_close.setdefault(canon, float(d["close"]))
+    near_days = int(((config or {}).get("tenor_window") or {}).get("near_expiration_drop_days",
+                                                                   TENOR_DEFAULTS["near_drop_days"]))
+    liq_cfg = {**LIQUIDITY_DEFAULTS, **((config or {}).get("liquidity") or {})}
+    rows = []
+    exp_dt_all = pd.to_datetime(options["expiration_date"], errors="coerce") \
+        if "expiration_date" in options else pd.Series(pd.NaT, index=options.index)
+    td_dt_all = pd.to_datetime(options["trade_date"], errors="coerce") \
+        if "trade_date" in options else pd.Series(pd.NaT, index=options.index)
+    for i, r in enumerate(options.itertuples(index=False)):
+        d = r._asdict()
+        reasons = []
+        F = float("nan")
+        fwd_source = ""
+        exp = str(d.get("expiration_date") or "")[:10]
+        dte = (exp_dt_all.iloc[i] - td_dt_all.iloc[i]).days \
+            if pd.notna(exp_dt_all.iloc[i]) and pd.notna(td_dt_all.iloc[i]) else None
+        T = dte / 365.0 if dte is not None and dte > 0 else None
+        is_call = str(d.get("callput") or "").upper() == "CALL"
+        K = d.get("strike")
+        discount = 1.0
+        if d.get("contract_kind") == "premium":
+            S = spot_close.get(str(d.get("underlying_spot_ticker") or "")) \
+                or spot_close.get(str(d.get("underlying_asset") or "")) \
+                or (float(d["underlying_settle_price"]) if pd.notna(d.get("underlying_settle_price")) else None)
+            if S and T:
+                discount = math.exp(-rate * T)
+                F = S * math.exp(rate * T)
+                fwd_source = "spot"
+            else:
+                reasons.append("нет спота для премиального опциона")
+        else:
+            uf = str(d.get("underlying_future") or "")
+            if uf in fwd_map:
+                F, fwd_source = fwd_map[uf], "futures_settle_or_mid"
+            elif (d.get("underlying_asset"), exp) in parity:
+                F, fwd_source = parity[(d.get("underlying_asset"), exp)], "put_call_parity"
+            elif pd.notna(d.get("underlying_settle_price")) and float(d.get("underlying_settle_price") or 0) > 0:
+                F, fwd_source = float(d["underlying_settle_price"]), "underlying_settle_price"
+            else:
+                reasons.append("нет форварда: фьючерс серии не найден и паритет не строится")
+        if T is None:
+            reasons.append("dte<=0 или нет экспирации")
+        if pd.isna(K) or d.get("callput") not in ("CALL", "PUT"):
+            reasons.append("нет страйка/стороны")
+        bid, ask = d.get("best_bid"), d.get("best_ask")
+        mid = (bid + ask) / 2 if pd.notna(bid) and pd.notna(ask) and bid > 0 and ask > 0 else float("nan")
+        ivs = {"iv_bid": None, "iv_ask": None, "iv_mid": None, "iv_settle": None}
+        greeks = {"delta": float("nan"), "gamma": float("nan"), "vega": float("nan"), "theta": float("nan")}
+        if not reasons and F and not pd.isna(F) and T:
+            for key, px in [("iv_bid", bid), ("iv_ask", ask), ("iv_mid", mid),
+                            ("iv_settle", d.get("settle_price"))]:
+                ivs[key] = solve_iv(px, F, float(K), T, is_call, discount) \
+                    if pd.notna(px) and px > 0 else None
+            primary = ivs["iv_mid"] if ivs["iv_mid"] is not None else ivs["iv_settle"]
+            if primary is not None:
+                greeks = black_greeks(F, float(K), T, primary, is_call, discount, rate if discount < 1 else 0.0)
+            else:
+                reasons.append("цена не даёт IV (ниже внутренней/выше рынка)")
+        else:
+            primary = None
+        iv_ex = d.get("iv_exchange")
+        mismatch = False
+        if primary is not None and pd.notna(iv_ex):
+            mismatch = abs(primary - float(iv_ex)) > IV_MISMATCH_PP
+        elif primary is not None and pd.notna(d.get("theor_price")) and float(d.get("theor_price") or 0) > 0 and T:
+            iv_theor = solve_iv(float(d["theor_price"]), F, float(K), T, is_call, discount)
+            if iv_theor is not None:
+                mismatch = abs(primary - iv_theor) > IV_MISMATCH_PP
+        is_liquid = bool(d.get("is_liquid")) if pd.notna(d.get("is_liquid")) else False
+        delta_ok = pd.notna(greeks["delta"]) and liq_cfg["delta_min"] <= abs(greeks["delta"]) <= liq_cfg["delta_max"]
+        cell_valid = bool(primary is not None and F and not pd.isna(F) and dte is not None
+                          and dte > near_days and is_liquid and delta_ok and not mismatch)
+        if primary is not None:
+            if not is_liquid:
+                reasons.append("неликвиден по фильтрам ликвидности")
+            if dte is not None and dte <= near_days:
+                reasons.append(f"dte<={near_days} (окно у экспирации)")
+            if not delta_ok:
+                reasons.append("дельта вне [0.05,0.95]")
+            if mismatch:
+                reasons.append("карантин: своя IV против биржевой расходится >2 п.п.")
+        fwd_val = float(F) if F and not pd.isna(F) else float("nan")
+        rows.append({
+            "trade_date": d.get("trade_date"), "secid": d.get("secid"),
+            "underlying_asset": d.get("underlying_asset"), "underlying_future": d.get("underlying_future"),
+            "underlying_spot_ticker": d.get("underlying_spot_ticker"),
+            "callput": d.get("callput"), "strike": K, "expiration_date": exp or None,
+            "expiration_is_approx": bool(d.get("expiration_is_approx")) if pd.notna(d.get("expiration_is_approx")) else True,
+            "series_type": d.get("series_type"), "contract_kind": d.get("contract_kind"),
+            "exercise_style": d.get("exercise_style"), "dte": dte, "forward": fwd_val,
+            "forward_source": fwd_source,
+            "moneyness": math.log(float(K) / fwd_val) if fwd_val and pd.notna(K) and K > 0 else float("nan"),
+            "rate_used": rate if d.get("contract_kind") == "premium" else 0.0,
+            "rate_source": rate_source if d.get("contract_kind") == "premium" else "",
+            "settle_price": d.get("settle_price"), "best_bid": bid, "best_ask": ask, "mid_price": mid,
+            "iv_bid": ivs["iv_bid"], "iv_ask": ivs["iv_ask"], "iv_mid": ivs["iv_mid"],
+            "iv_settle": ivs["iv_settle"], "iv_primary": primary,
+            "iv_exchange": float(iv_ex) if pd.notna(iv_ex) else float("nan"),
+            "theor_price": d.get("theor_price"), **greeks,
+            "iv_mismatch_flag": bool(mismatch), "is_liquid": is_liquid,
+            "is_near_expiry": bool(dte is not None and dte <= near_days),
+            "cell_valid": cell_valid, "invalid_reason": "; ".join(reasons),
+            "snapshot_time": d.get("snapshot_time"), "snapshot_phase": d.get("snapshot_phase"),
+            "era": d.get("era"),
+        })
+    iv = pd.DataFrame(rows, columns=cols)
+    for c in ["strike", "forward", "moneyness", "settle_price", "best_bid", "best_ask", "mid_price",
+              "iv_bid", "iv_ask", "iv_mid", "iv_settle", "iv_primary", "iv_exchange", "theor_price",
+              "delta", "gamma", "vega", "theta", "dte"]:
+        iv[c] = to_num(iv[c])
+    return iv
+
+
+def build_validity_mask(iv: pd.DataFrame) -> pd.DataFrame:
+    """Маска валидности ячеек сетки (derived_tensors.masks): широкая таблица
+    expiration_date x {CALL|PUT:страйк} -> 0/1 (cell_valid). По активам режется вызывающим."""
+    if iv is None or iv.empty:
+        return pd.DataFrame()
+    g = iv.copy()
+    g["cell_valid"] = g["cell_valid"].fillna(False).astype(int)
+    wide = g.pivot_table(index="expiration_date", columns=["callput", "strike"],
+                         values="cell_valid", aggfunc="max", fill_value=0)
+    wide.columns = [f"{cp}:{float(k):g}" for cp, k in wide.columns]
+    return wide.reset_index()
+
+
+def _log_iv_quality(iv: pd.DataFrame) -> None:
+    """Контроль качества IV против биржевой (там, где есть): медиана расхождения в п.п."""
+    if iv is None or iv.empty:
+        return
+    for asset, g in iv.groupby(iv["underlying_asset"].fillna("(нет)")):
+        both = g[g["iv_primary"].notna() & g["iv_exchange"].notna()]
+        msg = f"iv_snapshot {asset}: {len(g)} строк, валидных ячеек {int(g['cell_valid'].sum())}, карантин {int(g['iv_mismatch_flag'].sum())}"
+        if len(both):
+            med = float((both["iv_primary"] - both["iv_exchange"]).abs().median()) * 100
+            msg += f", медианное |своя-IV − IV биржи| = {med:.2f} п.п. по {len(both)} страйкам"
+        log.info(msg)
+
+
 # ---------------------------------------------------------------- сохранение
 def save_partition(df: pd.DataFrame, out_dir: Path, table: str, d: str,
                    asset: str | None = None, force: bool = True) -> Path | None:
@@ -1264,65 +1575,109 @@ def _report_row(report: list[dict], d: str, table: str, df: pd.DataFrame | None,
                    "status": "ok" if n else "skipped", "reason": reason})
 
 
+def _collect_history_frames(client, ds, args, tables, config, opt_dir, fut_dir, series_dir, report):
+    """Фьючерсы и опционы за один торговый день; IV включён — фьючерсы нужны даже без таблицы futures."""
+    futures = pd.DataFrame(columns=FUTURES_SCHEMA)
+    options = pd.DataFrame(columns=OPTIONS_SCHEMA)
+    assetcodes = [a.strip() for a in (args.assets or "").split(",") if a.strip()] or [None]
+    iv_on = "iv" in tables or not getattr(args, "no_iv", False)
+    if "futures" in tables or iv_on:
+        frames = []
+        for ac in assetcodes:
+            try:
+                frames.append(collect_futures_history(client, ds, fut_dir, config, ac))
+            except Exception as e:  # noqa: BLE001
+                log.warning("futures %s asset=%s: %s", ds, ac, e)
+                _report_row(report, ds, "futures_snapshot", None, f"asset={ac}: {e}")
+        if frames:
+            futures = pd.concat(frames, ignore_index=True)
+        futures = _finalize_futures(apply_liquidity_filters(futures, config))
+    if "options" in tables or iv_on:
+        frames = []
+        for ac in assetcodes:
+            try:
+                frames.append(collect_options_history(client, ds, opt_dir, series_dir, config, ac))
+            except Exception as e:  # noqa: BLE001
+                log.warning("options %s asset=%s: %s", ds, ac, e)
+                _report_row(report, ds, "options_snapshot", None, f"asset={ac}: {e}")
+        if frames:
+            options = pd.concat(frames, ignore_index=True)
+        options = apply_liquidity_filters(options, config)
+        options = map_option_to_future(options, futures)
+        options = _finalize_options(options)
+    return futures, options, iv_on
+
+
+def _save_iv(iv: pd.DataFrame, out_dir: Path, ds: str, args) -> None:
+    """iv_snapshot по активам + маски валидности; флаг карантина — обратно в options_snapshot."""
+    if iv is None or iv.empty:
+        return
+    group_and_save(iv, out_dir, "iv_snapshot", ds, "underlying_asset", False, args.force)
+    for asset, g in iv.groupby(iv["underlying_asset"].fillna("(нет)")):
+        mask = build_validity_mask(g)
+        if not mask.empty:
+            save_partition(mask, out_dir, "iv_validity_mask", ds, str(asset), args.force)
+    _log_iv_quality(iv)
+
+
+def _apply_mismatch_to_options(options: pd.DataFrame, iv: pd.DataFrame) -> pd.DataFrame:
+    if options is None or options.empty or iv is None or iv.empty:
+        return options
+    flag = iv.drop_duplicates("secid").set_index("secid")["iv_mismatch_flag"]
+    options = options.copy()
+    options["iv_mismatch_flag"] = options["secid"].map(flag).fillna(False).astype(bool)
+    return options
+
+
 def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     out_dir = Path(args.out)
     d0 = date.fromisoformat(args.from_date)
     d1 = date.fromisoformat(args.till_date)
     tables = args.tables
     opt_dir, fut_dir, series_dir = _load_directories(client, config)
-    assetcodes = [a.strip() for a in (args.assets or "").split(",") if a.strip()] or [None]
     report: list[dict] = []
     d = d0
     while d <= d1:
         ds = d.isoformat()
         log.info("=== %s ===", ds)
-        futures = pd.DataFrame(columns=FUTURES_SCHEMA)
-        options = pd.DataFrame(columns=OPTIONS_SCHEMA)
+        futures, options, iv_on = _collect_history_frames(
+            client, ds, args, tables, config, opt_dir, fut_dir, series_dir, report)
+        spot = pd.DataFrame()
+        if "spot" in tables or iv_on:
+            spot = collect_spot_history(client, ds, config)
+            if "spot" in tables:
+                save_partition(spot, out_dir, "underlying_spot", ds)
+                _report_row(report, ds, "underlying_spot", spot,
+                            "" if not spot.empty else "все источники недоступны/пусты")
+        rates_row = pd.DataFrame()
+        if "rates" in tables or iv_on:
+            rates_row = collect_rates(client, ds, args.rates_csv, cbr=getattr(args, "_cbr_cache", None))
+            if "rates" in tables:
+                save_partition(rates_row, out_dir, "rates", ds)
+                _report_row(report, ds, "rates", rates_row,
+                            "" if not rates_row.empty else "нет источника ставок (CBR/CSV)")
+        iv = pd.DataFrame()
+        if iv_on and not options.empty:
+            iv = compute_iv_snapshot(options, futures, spot, rates_row, config)
+            options = _apply_mismatch_to_options(options, iv)
         if "futures" in tables:
-            frames = []
-            for ac in assetcodes:
-                try:
-                    frames.append(collect_futures_history(client, ds, fut_dir, config, ac))
-                except Exception as e:  # noqa: BLE001
-                    log.warning("futures %s asset=%s: %s", ds, ac, e)
-                    _report_row(report, ds, "futures_snapshot", None, f"asset={ac}: {e}")
-            futures = pd.concat(frames, ignore_index=True) if frames else futures
-            futures = apply_liquidity_filters(futures, config)
-            futures = _finalize_futures(futures)
             group_and_save(futures, out_dir, "futures_snapshot", ds, "underlying_asset", True, args.force)
             log_coverage("futures_snapshot", ds, futures)
             _report_row(report, ds, "futures_snapshot", futures,
                         "" if not futures.empty else "история пуста (нет торгов/выходной)")
         if "options" in tables:
-            frames = []
-            for ac in assetcodes:
-                try:
-                    frames.append(collect_options_history(client, ds, opt_dir, series_dir, config, ac))
-                except Exception as e:  # noqa: BLE001
-                    log.warning("options %s asset=%s: %s", ds, ac, e)
-                    _report_row(report, ds, "options_snapshot", None, f"asset={ac}: {e}")
-            options = pd.concat(frames, ignore_index=True) if frames else options
-            options = apply_liquidity_filters(options, config)
-            options = map_option_to_future(options, futures)
-            options = _finalize_options(options)
             group_and_save(options, out_dir, "options_snapshot", ds, "underlying_asset", True, args.force)
             log_coverage("options_snapshot", ds, options)
             _report_row(report, ds, "options_snapshot", options,
                         "" if not options.empty else "история пуста (нет торгов/выходной)")
-            if options.empty and not futures.empty:
-                log.warning("%s: фьючерсы есть, опционов нет — форвард для IV недоступен", ds)
-        if "spot" in tables:
-            spot = collect_spot_history(client, ds, config)
-            save_partition(spot, out_dir, "underlying_spot", ds)
-            _report_row(report, ds, "underlying_spot", spot, "" if not spot.empty else "все источники недоступны/пусты")
+        if iv_on:
+            _save_iv(iv, out_dir, ds, args)
+            _report_row(report, ds, "iv_snapshot", iv,
+                        "" if not iv.empty else "опции пусты — IV считать не из чего")
         if "rvi" in tables:
             rvi = collect_rvi(client, ds, getattr(args, "rvi_csv", None))
             save_partition(rvi, out_dir, "rvi", ds)
             _report_row(report, ds, "rvi", rvi, "" if not rvi.empty else "RVI недоступен (нужен --rvi-csv)")
-        if "rates" in tables:
-            rates = collect_rates(client, ds, args.rates_csv, cbr=getattr(args, "_cbr_cache", None))
-            save_partition(rates, out_dir, "rates", ds)
-            _report_row(report, ds, "rates", rates, "" if not rates.empty else "нет источника ставок (CBR/CSV)")
         d += timedelta(days=1)
     _write_report(out_dir, report)
 
@@ -1335,37 +1690,43 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     _, _, series_dir = _load_directories(client, config)
     assetcodes = [a.strip() for a in (args.assets or "").split(",") if a.strip()] or None
     report: list[dict] = []
+    iv_on = "iv" in args.tables or not getattr(args, "no_iv", False)
     fut = pd.DataFrame(columns=FUTURES_SCHEMA)
-    if "futures" in args.tables:
+    if "futures" in args.tables or iv_on:
         fut = collect_futures_live(client, config, assetcodes)
-        fut = apply_liquidity_filters(fut, config)
-        fut = _finalize_futures(fut)
+        fut = _finalize_futures(apply_liquidity_filters(fut, config))
+    spot = collect_spot_history(client, ds, config) if ("spot" in args.tables or iv_on) else pd.DataFrame()
+    rates_row = collect_rates(client, ds, args.rates_csv, cbr=getattr(args, "_cbr_cache", None)) \
+        if ("rates" in args.tables or iv_on) else pd.DataFrame()
+    if "futures" in args.tables:
         group_and_save(fut, out_dir, "futures_snapshot", ds, "underlying_asset", True, args.force)
         log_coverage("futures_snapshot", ds, fut)
         _report_row(report, ds, "futures_snapshot", fut)
-    if "options" in args.tables:
+    if "options" in args.tables or iv_on:
         opts = collect_options_live(client, config, pd.DataFrame(), series_dir, assetcodes)
         opts = apply_liquidity_filters(opts, config)
-        if fut.empty and "futures" not in args.tables:
-            fut = collect_futures_live(client, config, assetcodes)
         opts = map_option_to_future(opts, fut)
         opts = _finalize_options(opts)
-        group_and_save(opts, out_dir, "options_snapshot", ds, "underlying_asset", True, args.force)
-        log_coverage("options_snapshot", ds, opts)
-        _report_row(report, ds, "options_snapshot", opts)
+        iv = compute_iv_snapshot(opts, fut, spot, rates_row, config) if iv_on else pd.DataFrame()
+        opts = _apply_mismatch_to_options(opts, iv)
+        if "options" in args.tables:
+            group_and_save(opts, out_dir, "options_snapshot", ds, "underlying_asset", True, args.force)
+            log_coverage("options_snapshot", ds, opts)
+            _report_row(report, ds, "options_snapshot", opts)
+        if iv_on:
+            _save_iv(iv, out_dir, ds, args)
+            _report_row(report, ds, "iv_snapshot", iv)
     if "spot" in args.tables:
-        spot = collect_spot_history(client, ds, config)
         save_partition(spot, out_dir, "underlying_spot", ds)
-        _report_row(report, ds, "underlying_spot", spot)
     if "rvi" in args.tables:
         rvi = collect_rvi(client, ds, getattr(args, "rvi_csv", None))
         save_partition(rvi, out_dir, "rvi", ds)
         _report_row(report, ds, "rvi", rvi)
     if "rates" in args.tables:
-        r = collect_rates(client, ds, args.rates_csv, cbr=getattr(args, "_cbr_cache", None))
-        save_partition(r, out_dir, "rates", ds)
-        _report_row(report, ds, "rates", r)
+        save_partition(rates_row, out_dir, "rates", ds)
+        _report_row(report, ds, "rates", rates_row)
     _write_report(out_dir, report)
+
 
 
 def _write_report(out_dir: Path, report: list[dict]) -> None:
@@ -1451,6 +1812,72 @@ def selftest() -> None:
                        "trade_date": ["2026-03-01", "2026-03-01"]})
     fl = apply_liquidity_filters(df, {})
     assert list(fl["is_liquid"]) == [True, False] and "is_near_expiry" in fl.columns
+
+    # --- Black-76: IV из цены и обратная цена, греки, отказ при цене ниже внутренней
+    for is_call in (True, False):
+        px = black_price(80000.0, 85000.0, 90 / 365, 0.20, is_call)
+        got = solve_iv(px, 80000.0, 85000.0, 90 / 365, is_call)
+        assert got is not None and abs(got - 0.20) < 1e-6, (is_call, got)
+        assert abs(black_price(80000.0, 85000.0, 90 / 365, got, is_call) - px) < 1e-6
+    assert solve_iv(black_price(100.0, 90.0, 0.25, 0.2, True) - 5.0, 100.0, 90.0, 0.25, True) is None
+    g_c = black_greeks(100.0, 100.0, 0.25, 0.3, True)
+    g_p = black_greeks(100.0, 100.0, 0.25, 0.3, False)
+    assert 0.4 < g_c["delta"] < 0.65 and abs(g_p["delta"] - (g_c["delta"] - 1.0)) < 1e-9, (g_c, g_p)
+    assert g_c["gamma"] > 0 and g_c["vega"] > 0
+    # премиальная схема: F=S*exp(rT), DF=exp(-rT)
+    r0, T0, S0 = 0.16, 120 / 365, 170.0
+    px = black_price(S0 * math.exp(r0 * T0), 180.0, T0, 0.25, True, math.exp(-r0 * T0))
+    got = solve_iv(px, S0 * math.exp(r0 * T0), 180.0, T0, True, math.exp(-r0 * T0))
+    assert got is not None and abs(got - 0.25) < 1e-6, got
+
+    # --- compute_iv_snapshot на синтетической доске с известной IV=20%: margined + паритет-фолбэк
+    def _opt(secid, cp, K, settle, **kw):
+        row = {"trade_date": "2026-01-12", "secid": secid, "shortname": secid, "underlying_asset": "Si",
+               "underlying_future": "SiH6", "underlying_spot_ticker": None, "callput": cp, "strike": K,
+               "expiration_date": "2026-03-19", "expiration_is_approx": True, "series_type": "quarterly",
+               "contract_kind": "margined_futures", "exercise_style": "american",
+               "best_bid": float("nan"), "best_ask": float("nan"), "last_price": float("nan"),
+               "theor_price": float("nan"), "iv_exchange": float("nan"), "settle_price": settle,
+               "underlying_settle_price": 80000.0, "num_trades": 5, "volume_today": 100,
+               "open_positions": 50, "snapshot_time": "2026-01-12 18:30:00",
+               "snapshot_phase": "evening_clearing", "era": "2026", "is_liquid": True, "dte": 66,
+               "is_near_expiry": False}
+        row.update(kw)
+        return row
+    F0, T1 = 80000.0, 66 / 365
+    rows = []
+    for K in (75000.0, 80000.0, 85000.0):
+        rows.append(_opt(f"Si{int(K)}BC6", "CALL", K, black_price(F0, K, T1, 0.20, True)))
+        rows.append(_opt(f"Si{int(K)}BO6", "PUT", K, black_price(F0, K, T1, 0.20, False)))
+    rows[2]["iv_exchange"] = 0.20          # ATM call: биржевая IV совпадает -> валиден
+    rows[4]["iv_exchange"] = 0.35          # call 85000: расхождение 15 п.п. -> карантин
+    opts = pd.DataFrame(rows)
+    futs = pd.DataFrame([{"secid": "SiH6", "settle_price": F0, "best_bid": float("nan"),
+                          "best_ask": float("nan"), "last_price": float("nan")}])
+    iv = compute_iv_snapshot(opts, futs, None, None, {})
+    atm = iv[iv["secid"] == "Si80000BC6"].iloc[0]
+    assert abs(atm["iv_settle"] - 0.20) < 1e-4 and atm["cell_valid"], atm
+    bad = iv[iv["secid"] == "Si85000BC6"].iloc[0]
+    assert bad["iv_mismatch_flag"] and not bad["cell_valid"], bad
+    iv_none = compute_iv_snapshot(opts, pd.DataFrame(), None, None, {})   # паритет восстанавливает F
+    atm2 = iv_none[iv_none["secid"] == "Si80000BC6"].iloc[0]
+    assert atm2["forward_source"] == "put_call_parity" and abs(atm2["iv_settle"] - 0.20) < 2e-3, atm2
+    mask = build_validity_mask(iv)
+    assert list(mask.columns)[0] == "expiration_date" and mask.shape[0] >= 1
+
+    # --- премиальный опцион: спот из underlying_spot, ставка из rates
+    S1, r1, T2 = 170.0, 0.16, 45 / 365
+    Fp = S1 * math.exp(r1 * T2)
+    prem = _opt("GZ170CC6", "CALL", 170.0, black_price(Fp, 170.0, T2, 0.25, True, math.exp(-r1 * T2)),
+                underlying_asset="GZ", underlying_future=None, contract_kind="premium",
+                exercise_style="european", expiration_date="2026-02-26", dte=45, underlying_spot_ticker="GAZP",
+                underlying_settle_price=float("nan"))
+    ivp = compute_iv_snapshot(pd.DataFrame([prem]), pd.DataFrame(),
+                              pd.DataFrame([{"ticker": "GAZP", "close": S1}]),
+                              pd.DataFrame([{"cb_key_rate": 16.0, "ruonia": 15.5}]), {})
+    prow = ivp.iloc[0]
+    assert abs(prow["iv_settle"] - 0.25) < 1e-4 and prow["forward_source"] == "spot" and prow["cell_valid"], prow
+
     print("selftest OK")
 
 
@@ -1468,6 +1895,7 @@ def main() -> None:
     ap.add_argument("--rates-csv", default=None, help="CSV с колонками date,ruonia,key_rate (% годовых)")
     ap.add_argument("--rvi-csv", default=None, help="CSV с колонками date,rvi_value (fallback для RVI)")
     ap.add_argument("--no-cbr", action="store_true", help="не ходить в SOAP Банка России за ставками")
+    ap.add_argument("--no-iv", action="store_true", help="не считать iv_snapshot (Black-76)")
     ap.add_argument("--force", action="store_true", help="совместимость: партиции и так перезаписываются атомарно")
     ap.add_argument("--selftest", action="store_true", help="офлайн-проверка парсеров и фильтров")
     ap.add_argument("-v", "--verbose", action="store_true")
