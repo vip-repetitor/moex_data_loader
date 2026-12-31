@@ -224,7 +224,8 @@ tables:
     - GET iss/engines/futures/markets/options/orderbook
     - GET .../trades
   rates:
-    description: Ставки и дисконтирование
+    description: Реализованные ставки Банка России (факт до даты t) и дисконтирование. Фьючерсные
+      цены сюда не используются и реализованную историю не восстанавливают
     fields:
     - name: cb_key_rate
       type: float
@@ -238,6 +239,89 @@ tables:
       type: dict[tenor -> yield]
       unit: '% годовых'
       purpose: кривая доходностей для длинных серий
+    - name: source
+      type: str
+      unit: '-'
+      purpose: источник факта (cbr_soap или csv экспорта ЦБ)
+    endpoints:
+    - 'GET cbr.ru/hd_base/ruonia/ (публичная история RUONIA с экспортом)'
+    - 'GET cbr.ru/hd_base/keyrate/ (история ключевой ставки ЦБ)'
+    - 'SOAP DailyInfo.asmx: KeyRate / Ruonia'
+    - 'CSV --rates-csv (date,ruonia,key_rate; формат живого экспорта подтвердить на первом прогоне)'
+  rates_implied:
+    description: Рыночные ожидания будущих ставок из срочного рынка ISS. Не история ставок
+      и не замена rates — цена фьючерса на дату t содержит только ожидание вперёд
+    separation_rule: rates = реализованный факт ЦБ до t; rates_implied = ожидания после t;
+      таблицы не смешивать, фьючерс не использовать как источник реализованной RUONIA/KeyRate
+    contract_families:
+    - code: KK (KEYRATE)
+      purpose: фьючерс на индекс ключевой ставки; два ближайших контракта, экспирация в плановые
+        даты заседаний ЦБ; implied_rate = SETTLEPRICE (пункты = % годовых)
+    - code: RR, полный код RUON (RUON-<мм>.<гг>)
+      purpose: фьючерс на среднюю ставку RUONIA за месяц; implied_rate = 100 - SETTLEPRICE;
+        серия помесячно, ближайшие контракты
+    - code: RF (RUONIA)
+      purpose: фьючерс на индекс RUONIA с 19.05.2026; implied_rate напрямую не инвертируется,
+        производный признак — изменение индекса между днями (index_change)
+    liquidity:
+      min_volume: 1
+      min_open_interest: 1
+      min_num_trades: 1
+    selection:
+      max_contracts_keyrate: 2
+      max_contracts_ruonia_average: 12
+      max_contracts_ruonia_index: 4
+    fields:
+    - name: trade_date
+      type: date
+      unit: '-'
+      purpose: дата среза (TRADEDATE истории фьючерсов)
+    - name: secid
+      type: str
+      unit: '-'
+      purpose: код фьючерса KK*/RR*/RF*
+    - name: instrument_type
+      type: enum[keyrate_futures,ruonia_average_futures,ruonia_index_futures]
+      unit: '-'
+      purpose: семейство процентного фьючерса
+    - name: settle_price
+      type: float
+      unit: пункты
+      purpose: SETTLEPRICE истории фьючерсов
+    - name: volume_today
+      type: int
+      unit: контрактов
+      purpose: VOLUME, флаг ликвидности
+    - name: open_positions
+      type: int
+      unit: контрактов
+      purpose: OPENPOSITION, флаг ликвидности
+    - name: implied_rate
+      type: float
+      unit: '% годовых'
+      purpose: KK — settle; RUON — 100-settle; RF — NaN (уровень индекса не является ставкой)
+    - name: spread_implied_vs_current
+      type: float
+      unit: п.п.
+      purpose: KK минус текущая ключевая ставка ЦБ; RUON минус текущая RUONIA (факт из rates)
+    - name: days_to_expiration
+      type: int
+      unit: дни
+      purpose: календарные дни от trade_date до expiration_date
+    - name: dte_to_meeting
+      type: int
+      unit: дни
+      purpose: дни до целевого планового заседания ЦБ из calendar_reference.cbr_meeting_dates
+        (для KK — заседание экспирации; для прочих — ближайшее заседание после trade_date)
+    - name: index_change
+      type: float
+      unit: пункты индекса
+      purpose: только RF — изменение settle к предыдущему торговому дню того же SECID
+    - name: is_liquid
+      type: bool
+      purpose: ликвидность по объёму/OI/сделкам (конфиг rates_implied)
+    endpoints:
+    - 'GET iss/history/engines/futures/markets/forts/securities?date= (уже собирается в futures_snapshot, фильтр KK/RR/RF)'
   rvi:
     description: Индекс волатильности RVI — скалярный индикатор риска в conditioning
     fields:
@@ -268,6 +352,24 @@ tables:
       purpose: история изменений спецификаций; разбивать данные на эпохи
     - name: option_to_future_map
       purpose: таблица связей опцион -> фьючерс -> базовый актив
+    cbr_meeting_dates:
+    - '2026-02-13'
+    - '2026-03-20'
+    - '2026-04-24'
+    - '2026-06-19'
+    - '2026-07-24'
+    - '2026-09-11'
+    - '2026-10-23'
+    - '2026-12-18'
+    - '2027-02-12'
+    - '2027-03-19'
+    - '2027-04-30'
+    - '2027-06-11'
+    - '2027-07-30'
+    - '2027-09-10'
+    - '2027-10-22'
+    - '2027-12-17'
+    cbr_meeting_calendar_source: 'https://www.cbr.ru/dkp/cal_mp/ (календарь решений по ключевой ставке; пополнять по годам)'
   data_quality:
     flags:
     - name: is_halted

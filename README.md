@@ -42,6 +42,8 @@ python moex_ivs_collector.py --repair --repair-secids Si80000BF5,Si85000BR5 \
 | `engines/futures/markets/forts/securities/{secid}` (справочник) | `[П]` | `SECID, SHORTNAME, ASSETCODE, LASTTRADEDATE` |
 | `engines/futures/markets/options/series.json` (справочник серий) model `[П]` | `SERIES_CODE, SERIES_TYPE, ASSET, EXPIRING_DATE, …` → `series_type` |
 | `DailyInfo.asmx` SOAP `KeyRate(d1,d2)` / `Ruonia(d1,d2)` | `[О]` | `<KR><DateMet/><Rate/></KR>`; `<ro><DateMet/><ruo/></ro>` — ставки в процентах |
+| `cbr.ru/hd_base/ruonia/` и `cbr.ru/hd_base/keyrate/` | `[О]` реализованные ставки ЦБ | экспорт истории RUONIA (ставка/объём/индекс) и истории ключевой ставки; точный CSV-формат подтвердить на первом живом прогоне |
+| `history/.../forts/securities?date=` (фильтр rates_implied) | `[П][В]` | те же колонки futures_snapshot; производная таблица выбирает SECID `KK*` / `RR*` (RUON) / `RF*` |
 
 Live-доски merged в `_merge_live_boards`: **marketdata** — BID/OFFER/LAST/volume;
 **statistics optionboard** — OI ближайших серий; **option-calc** — греки, IV, theorprice,
@@ -92,12 +94,52 @@ Sem'и семейств не смешиваются в одну модель IV:
 **Санити фьючерсов:** `is_quote_suspicious`, если `SETTLEPRICE ∉ [HIGHBID, LOWOFFER]`
 (дневной коридор). Разумно ли поднимать флаг для ликвидных фьючерсов [В] — проверим на живых данных.
 
-## Ставки ЦБ и сверка CSV↔API
+## Ставки: `rates` — только факт ЦБ, `rates_implied` — только ожидания
 
-RUONIA/ключевая ставка: публичный SOAP ЦБ (`KeyRate`/`Ruonia`, диапазонный preload с ffill)
-или CSV `--rates-csv` (колонки `date,ruonia,key_rate`) — останется приоритетным. На первом живом
+### rates: реализованные ставки Банка России
+
+RUONIA — публичная история Банка России (`cbr.ru/hd_base/ruonia/`, экспорт содержит ставку, объём
+сделок, индекс RUONIA и срочную версию) или SOAP `Ruonia`; ключевая ставка — история ЦБ
+(`cbr.ru/hd_base/keyrate/`) или SOAP `KeyRate`. В сборщике это публичный SOAP ЦБ
+(`KeyRate`/`Ruonia`, диапазонный preload с ffill) или CSV `--rates-csv`. Загрузчик CSV понимает
+базовый формат `date,ruonia,key_rate`, а также экспорт с разделителем `;`, русскими заголовками
+и десятичной запятой; точный живой формат экспорта подтвердить на первом прогоне. На первом живом
 прогоне цены API и CSV сверяются автоматически (`_compare_cbr_csv`): первое/последнее общее
 значение и средняя разница — поймает сдвиг дат/единиц.
+
+**Фьючерсные цены в `rates` никогда не подмешиваются.** Реализованную RUONIA/KeyRate из цены
+фьючерса на дату `t` восстановить нельзя: там только ожидание будущей ставки.
+
+### rates_implied: ожидания из срочного рынка (новая таблица)
+
+Производная таблица из уже собранного дневного `futures_snapshot` (история forts `?date=`:
+`TRADEDATE, SECID, SETTLEPRICE, VOLUME, OPENPOSITION, NUMTRADES`), фильтр по коротким SECID,
+без обхода по инструментам:
+
+| SECID | Инструмент | Формула `implied_rate`, % годовых |
+|---|---|---|
+| `KK*` (KEYRATE) | фьючерс на индекс ключевой ставки; два ближайших контракта, экспирация в плановые даты заседаний ЦБ | `SETTLEPRICE` (пункты = %) |
+| `RR*` (полный код RUON, напр. `RRF6 = RUON-1.26`) | фьючерс на **среднюю** RUONIA за месяц; серия помесячно | `100 − SETTLEPRICE` |
+| `RF*` (RUONIA) | фьючерс на **индекс** RUONIA с 19.05.2026 | не инвертируется в ставку (`NaN`); признак — `index_change` к предыдущему торговому дню того же SECID |
+
+Важно: «RUON» — полный/базовый код месячного фьючерса, а короткий SECID в ISS у него начинается
+с `RR` (официальная кодировка срочных контрактов MOEX), поэтому фильтр ищет `RR*`, а не `RUON*`.
+`RF*` не путать с `RR*`: первый — индекс, второй — средняя ставка.
+
+Обязательные поля/флаги: `is_liquid` по объёму/OI/сделкам (конфиг `rates_implied`, инструменты
+молодые и тонкие), `days_to_expiration`, `dte_to_meeting`. Календарь плановых заседаний ЦБ лежит
+в `calendar_reference.cbr_meeting_dates` YAML-схемы (2026–2027 с календаря ЦБ
+`cbr.ru/dkp/cal_mp/`; fallback того же списка — в коде), перекрывается `--cbr-meetings-csv`.
+Для KK `target_meeting_date` — заседание экспирации, `dte_to_meeting` — дни до него; для остальных
+семейств — ближайшее заседание после `trade_date` (`dte_to_next_meeting` всегда рядом).
+
+Производные признаки: `implied_rate`; `spread_implied_vs_current` (KK минус текущая ключевая
+ставка, RUON минус текущая RUONIA — факт берётся только из `rates`); `days_to_expiration`;
+для RF дополнительно `index_value`, `prev_settle_price`, `index_change`, `index_return_pct`.
+
+Индекс KEYRATE через ISS (шаблон как RVI) в обучающий период **не** тянем: расчёт индекса только
+с 24.08.2026, для ожиданий достаточно фьючерсов KK. Путь индекса при необходимости проверить
+на первом живом прогоне отдельной процедурой, как RVI.
 
 ## Надёжность (как в ТЗ)
 
@@ -118,4 +160,8 @@ RUONIA/ключевая ставка: публичный SOAP ЦБ (`KeyRate`/`R
 - Путь истории RVI — процедурой `--diagnose-rvi` выше.
 - Что подразумевается под «разумной» санити is_quote_suspicious для ликвидных фьючерсов (e.g. settle
   внутри коридора — норма; выход наружу — флаг).
-- SOAP ЦБ живьём ещё не вызывался.
+- SOAP ЦБ живьём ещё не вызывался; точный формат CSV-экспорта CBR (RUONIA/ключевая ставка)
+  подтвердить на первом живом прогоне и сверить первое/последнее значение с API.
+- Процентные фьючерсы в ISS history: фактический набор SECID/колонок `KK*`/`RR*`/`RF*`
+  (особенно соответствие RUON ↔ `RR*`) и даты экспирации KK относительно календаря заседаний.
+- Календарь заседаний ЦБ: в YAML/коде пока 2026–2027; пополнять по годам с `cbr.ru/dkp/cal_mp/`.

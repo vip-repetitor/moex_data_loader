@@ -25,6 +25,7 @@ moex_ivs_collector.py — сборщик EOD/live-данных с MOEX ISS дл�
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 import logging
@@ -134,6 +135,17 @@ def canonical_asset(code: Any) -> str | None:
 
 FUT_RE = re.compile(r"^([A-Za-z]+?)([FGHJKMNQUVXZ])(\d)$")
 FUT_RE_NO_MONTH = re.compile(r"^([A-Za-z]+?)(\d)$")
+# Процентные фьючерсы MOEX (официальная кодировка кодов срочных контрактов):
+# KK<месяц><год> — фьючерс на индекс ключевой ставки KEYRATE;
+# RF<месяц><год> — фьючерс на ИНДЕКС RUONIA;
+# RR<месяц><год> — фьючерс на СРЕДНЮЮ ставку RUONIA (полный код RUON-<мм>.<гг>,
+# напр. RRF6 = RUON-1.26). Именно RR, а не RUON, — префикс короткого SECID.
+RATE_FUTURE_RE = re.compile(r"^(KK|RF|RUON|RR)([FGHJKMNQUVXZ])(\d)(?:_\d{4})?$")
+RATE_FUTURE_FAMILY = {"KK": "keyrate", "RF": "ruonia_index", "RR": "ruonia_average", "RUON": "ruonia_average"}
+RATE_FUTURE_UNDERLYING = {"keyrate": "KEYRATE", "ruonia_average": "RUON", "ruonia_index": "RUONIA"}
+RATE_FUTURE_TYPE = {"keyrate": "keyrate_futures", "ruonia_average": "ruonia_average_futures",
+                    "ruonia_index": "ruonia_index_futures"}
+RATE_FUTURE_ORDER = {"keyrate": 0, "ruonia_average": 1, "ruonia_index": 2}
 # Краткий код опциона FORTS: {префикс}{страйк}[K]{буква месяца A-X}{год-цифра}[недельная A-E][_YYYY]
 OPT_FORTS_RE = re.compile(r"^([A-Za-z]+?)(\d+(?:[.,]\d+)?)([ABC])?([A-X])(\d)([A-E])?(?:_(\d{4}))?$")
 # «Длинный» код (SHORTNAME премиальных/маржируемых): {БА}{P|M}{DDMMYY}{C|P}{E|A}{страйк}
@@ -228,6 +240,19 @@ FUTURES_SCHEMA = ["trade_date", "secid", "shortname", "best_bid", "best_ask", "l
                   "open_positions", "expiration_date", "expiration_is_approx", "last_trade_date",
                   "is_quote_suspicious", "underlying_asset",
                   "snapshot_time", "snapshot_basis", "snapshot_phase", "era", "dte", "is_near_expiry"]
+
+# rates_implied — ОТДЕЛЬНАЯ таблица рыночных ожиданий из фьючерсов срочного рынка.
+# Она НЕ является историей ставок и не подменяет реализованные rates ЦБ:
+# цена фьючерса на дату t содержит только ожидание будущей ставки.
+RATES_IMPLIED_SCHEMA = ["trade_date", "secid", "shortname", "instrument_type", "underlying_asset",
+                        "short_code_prefix", "settle_price", "volume_today", "num_trades",
+                        "open_positions", "expiration_date", "last_trade_date",
+                        "implied_rate", "current_key_rate", "current_ruonia",
+                        "spread_implied_vs_current", "days_to_expiration",
+                        "next_meeting_date", "target_meeting_date", "dte_to_meeting",
+                        "dte_to_next_meeting", "index_value", "prev_settle_price",
+                        "index_change", "index_return_pct", "is_liquid", "is_quote_suspicious",
+                        "snapshot_time", "snapshot_basis", "snapshot_phase", "era", "source_path"]
 
 
 # ---------------------------------------------------------------- ISS-клиент
@@ -1213,44 +1238,339 @@ def collect_rvi(client: ISSClient, d: str, rvi_csv: str | None = None,
 
 
 def _load_rates_csv(rates_csv: str) -> pd.DataFrame:
-    rf = pd.read_csv(rates_csv)
-    col_d = pick(rf, "date", "TRADEDATE")
+    """Реализованные ставки ЦБ из пользовательского CSV (экспорт CBR / ручной файл).
+
+    Поддерживает базовый формат date,ruonia,key_rate и распространённые варианты
+    экспорта Банка России с русскими заголовками и разделителем ';' / десятичной запятой.
+    Точный живой формат экспорта подтвердить на первом прогоне (см. README).
+    """
+    try:
+        with open(rates_csv, encoding="utf-8-sig", errors="ignore") as fh:
+            header = fh.readline()
+    except OSError:
+        header = ""
+    sep = ";" if header.count(";") > header.count(",") else ","
+    rf = pd.read_csv(rates_csv, sep=sep, encoding="utf-8-sig")
+    rf.columns = [str(c).strip().lstrip("\ufeff") for c in rf.columns]
+    lowmap = {str(c).lower(): c for c in rf.columns}
+
+    def find(*names: str) -> str | None:
+        for n in names:
+            if n.lower() in lowmap:
+                return lowmap[n.lower()]
+        return None
+
+    def numcol(col: str | None) -> pd.Series:
+        if col is None:
+            return pd.Series(float("nan"), index=rf.index, dtype="float64")
+        vals = rf[col]
+        if not pd.api.types.is_numeric_dtype(vals):
+            vals = (vals.astype(str).str.replace("\xa0", "", regex=False)
+                    .str.replace(" ", "", regex=False)
+                    .str.replace(",", ".", regex=False))
+            vals = vals.replace({"nan": float("nan"), "NaN": float("nan"), "": float("nan"), "-": float("nan")})
+        return to_num(vals)
+
+    col_d = find("date", "trade_date", "tradeda", "дата", "datamet", "datemet")
     if col_d is None:
         rf["date"] = pd.NaT
         col_d = "date"
-    rf["trade_date"] = pd.to_datetime(rf[col_d], errors="coerce").dt.strftime("%Y-%m-%d")
-    for src, dst in [("ruonia", "ruonia"), ("key_rate", "cb_key_rate"), ("cb_key_rate", "cb_key_rate")]:
-        if src in rf.columns and dst not in rf.columns:
-            rf[dst] = to_num(rf[src])
+    try:
+        parsed_dates = pd.to_datetime(rf[col_d], errors="coerce", format="mixed", dayfirst=True)
+    except (TypeError, ValueError):
+        parsed_dates = pd.to_datetime(rf[col_d], errors="coerce", dayfirst=True)
+    rf["trade_date"] = parsed_dates.dt.strftime("%Y-%m-%d")
+    ruonia_col = find("ruonia", "ставка ruonia", "ruonia (%)", "ruo")
+    key_col = find("key_rate", "cb_key_rate", "ключевая ставка", "ставка ключевой ставки", "rate")
+    rf["ruonia"] = numcol(ruonia_col) if "ruonia" not in rf.columns else numcol("ruonia")
+    rf["cb_key_rate"] = numcol(key_col) if "cb_key_rate" not in rf.columns else numcol("cb_key_rate")
     return rf
 
 
 def collect_rates(client: ISSClient, d: str, rates_csv: str | None,
                   cbr: Any = None) -> pd.DataFrame:
-    """rates на дату: публичный SOAP Банка России (CBRClient, диапазон кэшируется сборщиком)
-    + CSV-импорт как приоритетный источник/дозаполнение. См. README, раздел ставок."""
+    """rates на дату — ТОЛЬКО реализованные ставки ЦБ (факт до t): SOAP Банка России
+    (CBRClient, диапазон кэшируется сборщиком) или CSV-экспорт ЦБ как приоритетный
+    источник/дозаполнение. Фьючерсные цены сюда никогда не подмешиваются — ожидания
+    живут в отдельной таблице rates_implied. См. README, раздел ставок."""
     ruonia = key_rate = None
-    source = None
+    sources: list[str] = []
     if rates_csv and Path(rates_csv).exists():
         rf = _load_rates_csv(rates_csv)
         row = rf[rf["trade_date"] == d]
         if len(row):
-            ruonia = row["ruonia"].iloc[0] if "ruonia" in row else None
-            key_rate = row["cb_key_rate"].iloc[0] if "cb_key_rate" in row else None
-            source = f"csv:{rates_csv}"
+            if "ruonia" in row and pd.notna(row["ruonia"].iloc[0]):
+                ruonia = row["ruonia"].iloc[0]
+                sources.append(f"csv:{rates_csv}")
+            if "cb_key_rate" in row and pd.notna(row["cb_key_rate"].iloc[0]):
+                key_rate = row["cb_key_rate"].iloc[0]
+                sources.append(f"csv:{rates_csv}")
     if cbr is not None:
         day = cbr.get(d)
         if day:
             if ruonia is None or (isinstance(ruonia, float) and pd.isna(ruonia)):
                 ruonia = day.get("ruonia")
-                source = "cbr_soap" if source is None else source
+                if ruonia is not None:
+                    sources.append("cbr_soap")
             if key_rate is None or (isinstance(key_rate, float) and pd.isna(key_rate)):
                 key_rate = day.get("cb_key_rate")
-                source = "cbr_soap" if source is None else source
+                if key_rate is not None:
+                    sources.append("cbr_soap")
     if ruonia is None and key_rate is None:
         return pd.DataFrame()
+    source = "+".join(dict.fromkeys(sources)) or "csv"
     return pd.DataFrame([{"trade_date": d, "ruonia": ruonia, "cb_key_rate": key_rate,
-                          "source": source or "csv"}])
+                          "source": source}])
+
+
+# ---------------------------------------------------------------- rates_implied: ожидания из фьючерсов
+# ВАЖНО: эта таблица не история ставок. Цена фьючерса на дату t — только рыночное ожидание
+# будущей ставки на горизонте контракта; реализованные RUONIA/KeyRate из неё не восстанавливаются.
+# Реализованный факт живёт только в rates (CBR SOAP / CSV ЦБ), сюда он попадает лишь колонками
+# current_* / spread_implied_vs_current для сопоставления ожидания с фактом на ту же дату.
+CBR_MEETING_DATES_FALLBACK = (
+    "2026-02-13", "2026-03-20", "2026-04-24", "2026-06-19", "2026-07-24", "2026-09-11", "2026-10-23", "2026-12-18",
+    "2027-02-12", "2027-03-19", "2027-04-30", "2027-06-11", "2027-07-30", "2027-09-10", "2027-10-22", "2027-12-17",
+)   # плановые заседания ЦБ по ключевой ставке; источник — календарь ЦБ cbr.ru/dkp/cal_mp/;
+    # на проде предпочтительно перекрывать calendar_reference.cbr_meeting_dates из YAML/CSV
+
+
+def classify_rate_future(secid: Any, shortname: Any = None, underlying_asset: Any = None) -> str | None:
+    """Семейство процентного фьючерса по короткому SECID (приоритет), затем SHORTNAME/ASSETCODE.
+
+    Возвращает keyrate | ruonia_average | ruonia_index или None:
+    KK* — индекс ключевой ставки; RR*/RUON* — средняя RUONIA за месяц (полный код RUON-*);
+    RF* — индекс RUONIA. SECID приоритетнее текста: RFU6 и RUON-9.26 легко перепутать по имени.
+    """
+    code = str(secid or "").strip().upper().split("_")[0]
+    m = RATE_FUTURE_RE.match(code)
+    if m:
+        return RATE_FUTURE_FAMILY[m.group(1)]
+    sn = re.sub(r"[^A-ZА-Я0-9]+", "", str(shortname or "").upper())
+    if sn.startswith("KEYRATE") or "КЛЮЧЕВОЙСТАВК" in sn or "КЛЮЧЕВАЯСТАВК" in sn:
+        return "keyrate"
+    if "ИНДЕКСRUONIA" in sn or "RUONIAИНДЕКС" in sn or re.match(r"^RUONIA\d", sn):
+        return "ruonia_index"
+    if "СТАВКАRUONIA" in sn or "RUONIAМБ" in sn or re.match(r"^RUON\d", sn):
+        return "ruonia_average"
+    ua = str(underlying_asset or "").strip().upper()
+    if ua in ("KEYRATE", "KK"):
+        return "keyrate"
+    if ua in ("RUON", "RR"):
+        return "ruonia_average"
+    if ua in ("RUONIA", "RF"):
+        return "ruonia_index"
+    return None
+
+
+def _coerce_meeting_dates(values: Any) -> list[date]:
+    out: list[date] = []
+    for v in values or []:
+        if isinstance(v, dict):
+            v = v.get("date") or v.get("meeting_date") or v.get("trade_date") or v.get("Дата")
+        if v is None or (isinstance(v, float) and pd.isna(v)):
+            continue
+        if isinstance(v, datetime):
+            out.append(v.date())
+        elif isinstance(v, date):
+            out.append(v)
+        else:
+            try:
+                out.append(date.fromisoformat(str(v)[:10]))
+            except ValueError:
+                continue
+    return sorted(set(out))
+
+
+def _cbr_meeting_dates(config: dict | None = None, meetings_csv: str | None = None) -> list[date]:
+    """Календарь плановых заседаний ЦБ: CSV (--cbr-meetings-csv) > YAML calendar_reference > fallback.
+
+    В YAML даты лежат в calendar_reference.cbr_meeting_dates (или cbr_meeting_dates верхнего уровня).
+    Fallback — только 2026–2027 с календаря ЦБ; для других лет календарь нужно дополнять.
+    """
+    if meetings_csv and Path(meetings_csv).exists():
+        try:
+            with open(meetings_csv, encoding="utf-8-sig", errors="ignore") as fh:
+                header = fh.readline()
+            sep = ";" if header.count(";") > header.count(",") else ","
+            mf = pd.read_csv(meetings_csv, sep=sep, encoding="utf-8-sig")
+            mf.columns = [str(c).strip().lstrip("\ufeff") for c in mf.columns]
+            lowmap = {str(c).lower(): c for c in mf.columns}
+            col = next((lowmap[n] for n in ("date", "meeting_date", "trade_date", "дата")
+                        if n in lowmap), mf.columns[0] if len(mf.columns) else None)
+            if col is not None:
+                dates = _coerce_meeting_dates(list(mf[col]))
+                if dates:
+                    return dates
+        except Exception as e:  # noqa: BLE001
+            log.warning("календарь заседаний ЦБ из CSV %s не прочитан: %s", meetings_csv, e)
+    cfg = config or {}
+    cal = cfg.get("calendar_reference") or {}
+    for values in (cal.get("cbr_meeting_dates"), cal.get("cbr_meetings"), cfg.get("cbr_meeting_dates")):
+        dates = _coerce_meeting_dates(values)
+        if dates:
+            return dates
+    return _coerce_meeting_dates(list(CBR_MEETING_DATES_FALLBACK))
+
+
+def _next_meeting_on_or_after(meetings: list[date], d: date) -> date | None:
+    i = bisect.bisect_left(meetings, d)
+    return meetings[i] if i < len(meetings) else None
+
+
+def _rates_implied_cfg(config: dict | None) -> dict:
+    cfg: dict = {}
+    ri = (((config or {}).get("tables") or {}).get("rates_implied") or {})
+    cfg.update(ri.get("liquidity") or {})
+    cfg.update(ri.get("selection") or {})
+    cfg.update((config or {}).get("rates_implied") or {})   # верхний уровень конфига приоритетнее
+    defaults = {"min_volume": 1, "min_open_interest": 1, "min_num_trades": 1,
+                "max_contracts_keyrate": 2, "max_contracts_ruonia_average": 12,
+                "max_contracts_ruonia_index": 4}
+    return {**defaults, **cfg}
+
+
+def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None = None,
+                          config: dict | None = None, previous_settle: dict[str, float] | None = None,
+                          meeting_dates: Any = None, meetings_csv: str | None = None) -> pd.DataFrame:
+    """rates_implied из среза futures_snapshot одного торгового дня.
+
+    Фильтр по коротким кодам SECID: KK (KEYRATE), RR/RUON (средняя RUONIA), RF (индекс RUONIA) —
+    без обхода по инструментам; сам срез фьючерсов уже собран историей forts ?date=.
+    Формулы (% годовых): KK implied_rate=SETTLEPRICE; RUON implied_rate=100-SETTLEPRICE;
+    RF — цена есть ожидаемый индекс на экспирацию, прямой ставки НЕ инвертируем (implied_rate=NaN),
+    производный признак — index_change/index_return_pct к предыдущему торговому дню того же SECID.
+    spread_implied_vs_current: KK минус текущая ключевая ЦБ, RUON минус текущая RUONIA (факт rates).
+    """
+    empty = pd.DataFrame(columns=RATES_IMPLIED_SCHEMA)
+    if futures is None or futures.empty or "secid" not in futures.columns:
+        return empty
+    cfg = _rates_implied_cfg(config)
+    meetings = _coerce_meeting_dates(meeting_dates) if meeting_dates is not None \
+        else _cbr_meeting_dates(config, meetings_csv)
+    meeting_set = set(meetings)
+    prev = {str(k).upper(): v for k, v in (previous_settle or {}).items()}
+
+    def first_rate(col: str) -> float:
+        if rates_row is None or rates_row.empty or col not in rates_row.columns:
+            return float("nan")
+        v = rates_row.iloc[0].get(col)
+        return float(v) if pd.notna(v) else float("nan")
+
+    current_key, current_ruonia = first_rate("cb_key_rate"), first_rate("ruonia")
+    trade_col = "trade_date" if "trade_date" in futures.columns else None
+    raw_rows: list[dict] = []
+    for _, r in futures.iterrows():
+        fam = classify_rate_future(r.get("secid"), r.get("shortname"), r.get("underlying_asset"))
+        if fam is None:
+            continue
+        trade_raw = r.get(trade_col) if trade_col else None
+        trade_dt = pd.to_datetime(trade_raw, errors="coerce") if trade_raw is not None else pd.NaT
+        if pd.isna(trade_dt):
+            continue
+        trade_d = trade_dt.date()
+        exp_dt = pd.to_datetime(r.get("expiration_date"), errors="coerce")
+        exp_d = None if pd.isna(exp_dt) else exp_dt.date()
+        if exp_d is not None and exp_d < trade_d:
+            continue                      # истёкший контракт — не будущее ожидание
+        secid = str(r.get("secid") or "").strip()
+        code = secid.upper().split("_")[0]
+        m = RATE_FUTURE_RE.match(code)
+        prefix = m.group(1) if m else {"keyrate": "KK", "ruonia_average": "RR", "ruonia_index": "RF"}[fam]
+        raw_rows.append({"_family": fam, "_trade_d": trade_d, "_exp_d": exp_d, "_secid": secid,
+                         "_prefix": prefix, "_row": r})
+    if not raw_rows:
+        return empty
+    # ближайшие серии по семействам: KK — две, RUON — помесячно (до 12), RF — ближайшие квартальные
+    limits = {"keyrate": int(cfg.get("max_contracts_keyrate") or 2),
+              "ruonia_average": int(cfg.get("max_contracts_ruonia_average") or 12),
+              "ruonia_index": int(cfg.get("max_contracts_ruonia_index") or 4)}
+    raw_rows.sort(key=lambda x: (RATE_FUTURE_ORDER[x["_family"]], x["_exp_d"] is None,
+                                 x["_exp_d"] or date.max, x["_secid"].upper()))
+    selected: list[dict] = []
+    for fam in ("keyrate", "ruonia_average", "ruonia_index"):
+        selected += [x for x in raw_rows if x["_family"] == fam][:max(limits.get(fam, 0), 0)]
+
+    out_rows: list[dict] = []
+    for item in selected:
+        r, fam = item["_row"], item["_family"]
+        secid, trade_d, exp_d = item["_secid"], item["_trade_d"], item["_exp_d"]
+        settle = float(r.get("settle_price")) if pd.notna(r.get("settle_price")) else float("nan")
+        volume = float(r.get("volume_today")) if pd.notna(r.get("volume_today")) else float("nan")
+        oi = float(r.get("open_positions")) if pd.notna(r.get("open_positions")) else float("nan")
+        ntrades = float(r.get("num_trades")) if "num_trades" in futures.columns and pd.notna(r.get("num_trades")) else float("nan")
+        is_liquid = bool(pd.notna(settle) and pd.notna(volume) and volume >= float(cfg.get("min_volume") or 0)
+                         and pd.notna(oi) and oi >= float(cfg.get("min_open_interest") or 0)
+                         and (pd.isna(ntrades) or ntrades >= float(cfg.get("min_num_trades") or 0)))
+        if fam == "keyrate":
+            implied = settle
+            spread = implied - current_key if pd.notna(implied) and pd.notna(current_key) else float("nan")
+        elif fam == "ruonia_average":
+            implied = 100.0 - settle if pd.notna(settle) else float("nan")
+            spread = implied - current_ruonia if pd.notna(implied) and pd.notna(current_ruonia) else float("nan")
+        else:
+            implied = float("nan")      # RF: уровень индекса не инвертируется в ставку напрямую
+            spread = float("nan")
+        next_meeting = _next_meeting_on_or_after(meetings, trade_d)
+        if fam == "keyrate" and exp_d is not None and exp_d in meeting_set:
+            target_meeting = exp_d      # KK экспирируется в плановую дату заседания
+        else:
+            target_meeting = next_meeting
+        prev_settle = float(prev.get(secid.upper())) if fam == "ruonia_index" and pd.notna(prev.get(secid.upper())) else float("nan")
+        index_change = settle - prev_settle if pd.notna(settle) and pd.notna(prev_settle) else float("nan")
+        index_return = (settle / prev_settle - 1.0) * 100.0 \
+            if pd.notna(settle) and pd.notna(prev_settle) and prev_settle > 0 else float("nan")
+        out_rows.append({
+            "trade_date": trade_d.isoformat(), "secid": secid,
+            "shortname": r.get("shortname") if pd.notna(r.get("shortname")) else "",
+            "instrument_type": RATE_FUTURE_TYPE[fam], "underlying_asset": RATE_FUTURE_UNDERLYING[fam],
+            "short_code_prefix": "RR" if item["_prefix"] == "RUON" else item["_prefix"],
+            "settle_price": settle, "volume_today": volume, "num_trades": ntrades, "open_positions": oi,
+            "expiration_date": exp_d.isoformat() if exp_d else "",
+            "last_trade_date": str(r.get("last_trade_date"))[:10] if pd.notna(r.get("last_trade_date")) else "",
+            "implied_rate": implied, "current_key_rate": current_key, "current_ruonia": current_ruonia,
+            "spread_implied_vs_current": spread,
+            "days_to_expiration": float((exp_d - trade_d).days) if exp_d else float("nan"),
+            "next_meeting_date": next_meeting.isoformat() if next_meeting else "",
+            "target_meeting_date": target_meeting.isoformat() if target_meeting else "",
+            "dte_to_meeting": float((target_meeting - trade_d).days) if target_meeting else float("nan"),
+            "dte_to_next_meeting": float((next_meeting - trade_d).days) if next_meeting else float("nan"),
+            "index_value": settle if fam == "ruonia_index" else float("nan"),
+            "prev_settle_price": prev_settle, "index_change": index_change, "index_return_pct": index_return,
+            "is_liquid": is_liquid,
+            "is_quote_suspicious": bool(r.get("is_quote_suspicious")) if pd.notna(r.get("is_quote_suspicious")) else False,
+            "snapshot_time": r.get("snapshot_time") if pd.notna(r.get("snapshot_time")) else f"{trade_d.isoformat()} 18:30:00",
+            "snapshot_basis": r.get("snapshot_basis") if pd.notna(r.get("snapshot_basis")) else "futures_history_evening_clearing_settle",
+            "snapshot_phase": r.get("snapshot_phase") if pd.notna(r.get("snapshot_phase")) else "evening_clearing",
+            "era": r.get("era") if pd.notna(r.get("era")) else era_of(trade_d.isoformat(), config or {}),
+            "source_path": FUTURES_HISTORY_PATH,
+        })
+    out = pd.DataFrame(out_rows).reindex(columns=RATES_IMPLIED_SCHEMA)
+    for c in ["settle_price", "volume_today", "num_trades", "open_positions", "implied_rate",
+              "current_key_rate", "current_ruonia", "spread_implied_vs_current", "days_to_expiration",
+              "dte_to_meeting", "dte_to_next_meeting", "index_value", "prev_settle_price",
+              "index_change", "index_return_pct"]:
+        out[c] = to_num(out[c])
+    if "is_liquid" in out.columns:
+        out["is_liquid"] = out["is_liquid"].fillna(False).astype(bool)
+    if "is_quote_suspicious" in out.columns:
+        out["is_quote_suspicious"] = out["is_quote_suspicious"].fillna(False).astype(bool)
+    counts = out.groupby("instrument_type").size().to_dict() if not out.empty else {}
+    log.info("rates_implied %s: %d строк %s", out["trade_date"].iloc[0] if not out.empty else "?", len(out), counts)
+    return out
+
+
+def _update_prev_rate_settle(prev: dict[str, float], futures: pd.DataFrame | None) -> dict[str, float]:
+    """Предыдущие SETTLEPRICE процентных фьючерсов — база index_change для RF на следующий день."""
+    if futures is None or futures.empty or "secid" not in futures.columns:
+        return prev
+    for _, r in futures.iterrows():
+        if classify_rate_future(r.get("secid"), r.get("shortname"), r.get("underlying_asset")) is None:
+            continue
+        if pd.notna(r.get("settle_price")):
+            prev[str(r.get("secid")).strip().upper()] = float(r.get("settle_price"))
+    return prev
+
 
 
 # ---------------------------------------------------------------- ставки ЦБ: публичный SOAP DailyInfo.asmx
@@ -1369,7 +1689,8 @@ def _maybe_cbr(args: argparse.Namespace, d0: str, d1: str) -> CBRClient | None:
     args._cbr_cache = None
     if getattr(args, "no_cbr", False):
         return None
-    if "rates" not in args.tables and (getattr(args, "no_iv", False) or "iv" not in args.tables):
+    if ("rates" not in args.tables and "rates_implied" not in args.tables
+            and (getattr(args, "no_iv", False) or "iv" not in args.tables)):
         return None
     client = CBRClient()
     try:
@@ -2118,9 +2439,12 @@ def _collect_history_frames(client, ds, args, tables, config, opt_dir, fut_dir, 
     options = pd.DataFrame(columns=OPTIONS_SCHEMA)
     assetcodes = [a.strip() for a in (args.assets or "").split(",") if a.strip()] or [None]
     iv_on = "iv" in tables or not getattr(args, "no_iv", False)
-    if "futures" in tables or iv_on:
+    fut_asset_codes = list(assetcodes)
+    if "rates_implied" in tables and None not in fut_asset_codes:
+        fut_asset_codes.append(None)   # KK/RR/RF нужны целиком, без фильтра --assets по Si/RI/...
+    if "futures" in tables or iv_on or "rates_implied" in tables:
         frames = []
-        for ac in assetcodes:
+        for ac in fut_asset_codes:
             try:
                 frames.append(collect_futures_history(client, ds, fut_dir, config, ac))
             except Exception as e:  # noqa: BLE001
@@ -2128,6 +2452,8 @@ def _collect_history_frames(client, ds, args, tables, config, opt_dir, fut_dir, 
                 _report_row(report, ds, "futures_snapshot", None, f"asset={ac}: {e}")
         if frames:
             futures = pd.concat(frames, ignore_index=True)
+            if len(fut_asset_codes) > 1 and {"trade_date", "secid"} <= set(futures.columns):
+                futures = futures.drop_duplicates(subset=["trade_date", "secid"], keep="first")
         futures = _finalize_futures(apply_liquidity_filters(futures, config))
     if "options" in tables or iv_on:
         frames = []
@@ -2176,6 +2502,9 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     if "rvi" in tables:
         args._rvi_cache = load_rvi_range(client, args.from_date, args.till_date, getattr(args, "rvi_csv", None))
     report: list[dict] = []
+    prev_rate_settle: dict[str, float] = {}
+    meeting_dates = _cbr_meeting_dates(config, getattr(args, "cbr_meetings_csv", None)) \
+        if "rates_implied" in tables else []
     d = d0
     while d <= d1:
         ds = d.isoformat()
@@ -2190,12 +2519,20 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
                 _report_row(report, ds, "underlying_spot", spot,
                             "" if not spot.empty else "все источники недоступны/пусты")
         rates_row = pd.DataFrame()
-        if "rates" in tables or iv_on:
+        if "rates" in tables or iv_on or "rates_implied" in tables:
             rates_row = collect_rates(client, ds, args.rates_csv, cbr=getattr(args, "_cbr_cache", None))
             if "rates" in tables:
                 save_partition(rates_row, out_dir, "rates", ds)
                 _report_row(report, ds, "rates", rates_row,
                             "" if not rates_row.empty else "нет источника ставок (CBR/CSV)")
+        if "rates_implied" in tables:
+            rates_implied = collect_rates_implied(futures, rates_row, config, prev_rate_settle,
+                                                  meeting_dates=meeting_dates)
+            save_partition(rates_implied, out_dir, "rates_implied", ds)
+            log_coverage("rates_implied", ds, rates_implied)
+            _report_row(report, ds, "rates_implied", rates_implied,
+                        "" if not rates_implied.empty else "нет фьючерсов KK/RR/RF в futures_snapshot дня")
+            prev_rate_settle = _update_prev_rate_settle(prev_rate_settle, futures)
         iv = pd.DataFrame()
         if iv_on and not options.empty:
             iv = compute_iv_snapshot(options, futures, spot, rates_row, config)
@@ -2235,12 +2572,18 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     report: list[dict] = []
     iv_on = "iv" in args.tables or not getattr(args, "no_iv", False)
     fut = pd.DataFrame(columns=FUTURES_SCHEMA)
-    if "futures" in args.tables or iv_on:
-        fut = collect_futures_live(client, config, assetcodes)
+    if "futures" in args.tables or iv_on or "rates_implied" in args.tables:
+        fut = collect_futures_live(client, config, None if "rates_implied" in args.tables else assetcodes)
         fut = _finalize_futures(apply_liquidity_filters(fut, config))
     spot = collect_spot_history(client, ds, config) if ("spot" in args.tables or iv_on) else pd.DataFrame()
     rates_row = collect_rates(client, ds, args.rates_csv, cbr=getattr(args, "_cbr_cache", None)) \
-        if ("rates" in args.tables or iv_on) else pd.DataFrame()
+        if ("rates" in args.tables or iv_on or "rates_implied" in args.tables) else pd.DataFrame()
+    if "rates_implied" in args.tables:
+        rates_implied = collect_rates_implied(
+            fut, rates_row, config, {}, meetings_csv=getattr(args, "cbr_meetings_csv", None))
+        save_partition(rates_implied, out_dir, "rates_implied", ds)
+        log_coverage("rates_implied", ds, rates_implied)
+        _report_row(report, ds, "rates_implied", rates_implied)
     if "futures" in args.tables:
         group_and_save(fut, out_dir, "futures_snapshot", ds, "underlying_asset", True, args.force)
         log_coverage("futures_snapshot", ds, fut)
@@ -2435,6 +2778,57 @@ def selftest() -> None:
     ivsusp = compute_iv_snapshot(pd.DataFrame([susp_row]), futs, None, None, {})
     assert ivsusp.iloc[0]["suspicious_iv"] and not ivsusp.iloc[0]["cell_valid"], ivsusp.iloc[0]
 
+
+    # --- rates_implied: классификация коротких кодов KK / RR(RUON) / RF и формулы ожиданий
+    assert classify_rate_future("KKZ6") == "keyrate"
+    assert classify_rate_future("RRF6") == "ruonia_average"       # RRF6 = RUON-1.26, префикс SECID именно RR
+    assert classify_rate_future("RUONZ6") == "ruonia_average"
+    assert classify_rate_future("RFZ6") == "ruonia_index"
+    assert classify_rate_future("XXXX", "KEYRATE-12.26") == "keyrate"
+    assert classify_rate_future("XXXX", "RUONIA-9.26") == "ruonia_index"
+    assert classify_rate_future("XXXX", "СтавкаRUONIA_МБ-1.26") == "ruonia_average"
+    assert classify_rate_future("SiM5") is None
+    def _rate_fut(secid, settle, exp, vol=10, oi=100, ntr=2, td="2026-10-01"):
+        return {"trade_date": td, "secid": secid, "shortname": secid, "settle_price": settle,
+                "volume_today": vol, "open_positions": oi, "num_trades": ntr,
+                "expiration_date": exp, "last_trade_date": exp, "is_quote_suspicious": False,
+                "snapshot_time": f"{td} 18:30:00", "snapshot_basis": "test", "snapshot_phase": "evening_clearing",
+                "era": "2026_rvi_new"}
+    _fut_day = pd.DataFrame([
+        _rate_fut("KKV6", 13.9, "2026-10-23"),                                  # ближайшее заседание
+        _rate_fut("KKZ6", 13.5, "2026-12-18", vol=0, ntr=0),                   # второе, но без сделок -> неликвид
+        _rate_fut("KKG7", 14.2, "2027-02-12"),                                 # третье — за лимитом двух ближайших
+        _rate_fut("RRX6", 86.0, "2026-11-30", vol=5, oi=50, ntr=1),            # средняя RUONIA: 100-86=14
+        _rate_fut("RFZ6", 4.6308, "2026-12-01", vol=5, oi=100, ntr=1),         # индекс RUONIA
+        _rate_fut("SiZ6", 80000.0, "2026-12-18"),                              # не процентный — отфильтрован
+    ])
+    _ri = collect_rates_implied(
+        _fut_day, pd.DataFrame([{"cb_key_rate": 14.0, "ruonia": 13.8}]),
+        {"calendar_reference": {"cbr_meeting_dates": ["2026-10-23", "2026-12-18", "2027-02-12"]}},
+        previous_settle={"RFZ6": 4.6200})
+    _kk = _ri[_ri["instrument_type"] == "keyrate_futures"].reset_index(drop=True)
+    assert list(_kk["secid"]) == ["KKV6", "KKZ6"], _kk          # только два ближайших KK
+    assert abs(_kk.loc[0, "implied_rate"] - 13.9) < 1e-9 and abs(_kk.loc[0, "spread_implied_vs_current"] + 0.1) < 1e-9, _kk.loc[0]
+    assert _kk.loc[0, "target_meeting_date"] == "2026-10-23" and _kk.loc[0, "dte_to_meeting"] == 22, _kk.loc[0]
+    assert _kk.loc[0, "is_liquid"] and not _kk.loc[1, "is_liquid"], _kk      # объём/OI: KKZ6 без сделок
+    _ruon = _ri[_ri["instrument_type"] == "ruonia_average_futures"].iloc[0]
+    assert abs(_ruon["implied_rate"] - 14.0) < 1e-9 and abs(_ruon["spread_implied_vs_current"] - 0.2) < 1e-9, _ruon
+    assert _ruon["underlying_asset"] == "RUON" and _ruon["dte_to_meeting"] == 22, _ruon
+    _rf = _ri[_ri["instrument_type"] == "ruonia_index_futures"].iloc[0]
+    assert pd.isna(_rf["implied_rate"]) and pd.isna(_rf["spread_implied_vs_current"]), _rf
+    assert abs(_rf["index_change"] - 0.0108) < 1e-9 and abs(_rf["index_value"] - 4.6308) < 1e-9, _rf
+    assert _cbr_meeting_dates({})[0].isoformat() == "2026-02-13"            # fallback календаря ЦБ
+    assert _rates_implied_cfg({"tables": {"rates_implied": {"liquidity": {"min_volume": 5}}}})["min_volume"] == 5
+
+    # --- CSV реализации ставок ЦБ: экспорт с ';' и десятичной запятой
+    import tempfile as _tf_rates
+    with _tf_rates.TemporaryDirectory() as _tdr:
+        _p = Path(_tdr) / "rates.csv"
+        _p.write_text("Дата;Ставка RUONIA;Ключевая ставка\n02.06.2025;15,5;16,0\n", encoding="utf-8")
+        _loaded = _load_rates_csv(str(_p))
+        assert _loaded.loc[0, "trade_date"] == "2025-06-02", _loaded
+        assert abs(_loaded.loc[0, "ruonia"] - 15.5) < 1e-9 and abs(_loaded.loc[0, "cb_key_rate"] - 16.0) < 1e-9, _loaded
+
     # --- CBR SOAP: парсер датасетов по реальным формам KeyRate/Ruonia, конверт запроса
     kr_xml = ("<root><KR><DateMet>2023-01-01T00:00:00</DateMet><Rate>7.5</Rate></KR>"
               "<KR><DateMet>2023-06-01T00:00:00</DateMet><Rate>8,5</Rate></KR></root>")
@@ -2521,7 +2915,10 @@ def selftest() -> None:
                         "VOLUME", "OPENPOSITION", "NUMTRADES", "SETTLEPRICE_RUB", "HIGHBID", "LOWOFFER", "SWAPRATE"]
                 d = params.get("date", "2025-06-02")
                 rows = [[d, "SiM5", 79900, 80100, 79800, 80050, 80000.0, 1000, 100000, 50, 80000.0, 79950.0, 80020.0, 0.0],
-                        [d, "SiU5", 80400, 80600, 80300, 80550, 80500.0, 200, 30000, 10, 80500.0, 80400.0, 80600.0, 0.0]]
+                        [d, "SiU5", 80400, 80600, 80300, 80550, 80500.0, 200, 30000, 10, 80500.0, 80400.0, 80600.0, 0.0],
+                        [d, "KKZ6", 13.4, 13.6, 13.3, 13.5, 13.5, 10, 100, 2, 13.5, 13.4, 13.6, 0.0],
+                        [d, "RRF6", 91.8, 92.2, 91.5, 92.0, 92.0, 0, 100, 0, 92.0, 91.9, 92.1, 0.0],
+                        [d, "RFZ6", 4.59, 4.61, 4.58, 4.60, 4.60, 5, 20, 1, 4.6, 4.59, 4.61, 0.0]]
                 return {"history": {"columns": cols, "data": rows}}
             if p.startswith(OPTIONS_HISTORY_PATH + "/"):
                 cols = ["TRADEDATE", "SECID", "SETTLEPRICE", "VOLUME", "OPENPOSITION", "NUMTRADES", "CLOSE"]
@@ -2535,8 +2932,10 @@ def selftest() -> None:
     import types as _types
     with tempfile.TemporaryDirectory() as td:
         sargs = _types.SimpleNamespace(
-            out=td, from_date="2025-06-02", till_date="2025-06-03", tables=["options", "futures", "spot", "rvi", "rates"],
-            assets=None, rates_csv=None, rvi_csv=None, no_iv=False, no_cbr=True, force=True, _cbr_cache=None)
+            out=td, from_date="2025-06-02", till_date="2025-06-03",
+            tables=["options", "futures", "spot", "rvi", "rates", "rates_implied"],
+            assets=None, rates_csv=None, rvi_csv=None, cbr_meetings_csv=None,
+            no_iv=False, no_cbr=True, force=True, _cbr_cache=None)
         run_eod(_FakeISS(), sargs, {})
         root = Path(td)
         opt_files = list(root.glob("options_snapshot/date=2025-06-02/*/*.parquet"))
@@ -2552,6 +2951,14 @@ def selftest() -> None:
         med_iv = iv_day["iv_settle"].median()
         assert abs(med_iv - 0.20) < 0.005, iv_day[["secid", "iv_settle"]]          # медиана своя IV vs 20% (биржевой нет в истории)
         assert int(iv_day["cell_valid"].sum()) >= 2, iv_day
+        ri_files = list(root.glob("rates_implied/date=2025-06-03/*.parquet"))   # второй день: prev settle уже есть
+        assert ri_files, sorted(str(p) for p in root.rglob("rates_implied/*"))
+        ri_day = pd.concat([pd.read_parquet(p) for p in ri_files])
+        assert set(ri_day["instrument_type"]) == {"keyrate_futures", "ruonia_average_futures", "ruonia_index_futures"}, ri_day
+        assert abs(float(ri_day.loc[ri_day["secid"] == "KKZ6", "implied_rate"].iloc[0]) - 13.5) < 1e-9, ri_day
+        assert abs(float(ri_day.loc[ri_day["secid"] == "RRF6", "implied_rate"].iloc[0]) - 8.0) < 1e-9, ri_day
+        assert not bool(ri_day.loc[ri_day["secid"] == "RRF6", "is_liquid"].iloc[0]), ri_day
+        assert abs(float(ri_day.loc[ri_day["secid"] == "RFZ6", "index_change"].iloc[0])) < 1e-9, ri_day
         liq_files = list(root.glob("options_snapshot_liquid/date=2025-06-02/*/*.parquet"))
         assert liq_files and len(pd.concat([pd.read_parquet(p) for p in liq_files])) < len(opts_day)  # покрытие после фильтров < до
 
@@ -2610,12 +3017,13 @@ def main() -> None:
     ap.add_argument("--mode", choices=["eod", "live"], default="eod")
     ap.add_argument("--from", dest="from_date", default=None)
     ap.add_argument("--till", dest="till_date", default=None)
-    ap.add_argument("--tables", default="options,futures,spot,rvi,rates",
-                    help="подмножество: options,futures,spot,rvi,rates (iv добавляет таблица iv_snapshot)")
+    ap.add_argument("--tables", default="options,futures,spot,rvi,rates,rates_implied",
+                    help="подмножество: options,futures,spot,rvi,rates,rates_implied (iv добавляет iv_snapshot)")
     ap.add_argument("--assets", default=None,
                     help="ASSETCODE через запятую (Si,RTS,BR,...): запросы истории/доски по этим активам")
     ap.add_argument("--out", default="data/raw")
-    ap.add_argument("--rates-csv", default=None, help="CSV с колонками date,ruonia,key_rate (%% годовых)")
+    ap.add_argument("--rates-csv", default=None, help="CSV реализованных ставок ЦБ: date,ruonia,key_rate (%% годовых)")
+    ap.add_argument("--cbr-meetings-csv", default=None, help="CSV календаря заседаний ЦБ по ключевой ставке (колонка date)")
     ap.add_argument("--rvi-csv", default=None, help="CSV с колонками date,rvi_value (fallback для RVI)")
     ap.add_argument("--no-cbr", action="store_true", help="не ходить в SOAP Банка России за ставками")
     ap.add_argument("--no-iv", action="store_true", help="не считать iv_snapshot (Black-76)")
