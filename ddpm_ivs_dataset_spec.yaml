@@ -1,0 +1,429 @@
+meta:
+  name: moex_forts_options_dataset_for_ddpm_ivs
+  version: '1.0'
+  purpose: Сбор сырых данных с Московской биржи (FORTS) для построения поверхностей подразумеваемой волатильности
+    (IVS) и обучения условного DDPM-генератора IVS
+  notes_for_agent:
+  - Срезы опционной доски делаются по фиксированному времени (например 18:30 мск) и строго синхронизируются
+    со снимком фьючерсов той же серии.
+  - EOD-снимки обязательны, внутридневные (15 мин / 1 мин) желательны.
+  - Все числовые поля хранить с явными NaN для пропусков; не заполнять нулями.
+  - 'Формат хранения: parquet, партиционирование по дате и базовому активу.'
+assets:
+  underlyings_options:
+  - Si
+  - RI (RTS)
+  - RTS-акции (GZR, SBER, GMKR, LKOH и др.)
+  - CR (CNY/RUB)
+  - BR (Brent)
+  underlyings_spot_for_conditions:
+  - IMOEX
+  - RTSI
+  - USD/RUB
+  - EUR/RUB
+  - CNY/RUB
+  - нефть
+  - золото
+  - ОФЗ-кривая
+  volatility_index: RVI
+snapshot_policy:
+  eod:
+    required: true
+    time: 18:30 MSK
+    note: фиксировать до закрытия основной сессии; время одинаковое для опционов и фьючерсов
+  intraday:
+    required: false
+    frequency_options:
+    - 15min
+    - 1min
+    note: больше независимых наблюдений для обучения
+  clearing_aware: true
+  note: 'учитывать клиринги срочного рынка: теорцена и IV пересчитываются в клиринг, срезы фиксировать
+    относительно клиринга'
+tables:
+  options_snapshot:
+    description: Снимок всей опционной доски по всем активам и сериям; включает неликвидные страйки
+    fields:
+    - name: secid
+      type: str
+      unit: '-'
+      purpose: код инструмента, ключ связи
+    - name: shortname
+      type: str
+      unit: '-'
+      purpose: человекочитаемое имя
+    - name: underlying_future
+      type: str
+      unit: '-'
+      purpose: базовый фьючерс (для маржируемых) или базовый актив
+    - name: underlying_asset
+      type: str
+      unit: '-'
+      purpose: Si/RI/акция/валюта
+    - name: callput
+      type: enum[CALL,PUT]
+      unit: '-'
+      purpose: сторона улыбки
+    - name: strike
+      type: float
+      unit: ед. базового актива
+      purpose: ось X поверхности
+    - name: expiration_date
+      type: date
+      unit: '-'
+      purpose: ось T поверхности
+    - name: series_type
+      type: enum[weekly,monthly,quarterly]
+      unit: '-'
+      purpose: фильтрация серий
+    - name: contract_kind
+      type: enum[margined_futures,premium]
+      unit: '-'
+      purpose: разные модели ценообразования (Black-76 vs премиальные европейские)
+    - name: exercise_style
+      type: enum[american,european]
+      unit: '-'
+      purpose: модель инверсии в IV
+    - name: best_bid
+      type: float
+      unit: пункты
+      purpose: честная цена страйка (не last)
+    - name: best_ask
+      type: float
+      unit: пункты
+      purpose: честная цена страйка
+    - name: last_price
+      type: float
+      unit: пункты
+      purpose: контроль качества, детекция протухших котировок
+    - name: last_trade_time
+      type: timestamp
+      unit: '-'
+      purpose: свежесть котировки
+    - name: theor_price
+      type: float
+      unit: пункты
+      purpose: биржевой бенчмарк собственного прайсера
+    - name: iv_exchange
+      type: float
+      unit: доля (напр. 0.35)
+      purpose: готовые IV по страйкам для валидации собственного прайсера
+    - name: delta
+      type: float
+      unit: '-'
+      purpose: фильтр по дельте, валидация улыбки
+    - name: gamma
+      type: float
+      unit: '-'
+      purpose: валидация улыбки
+    - name: vega
+      type: float
+      unit: пункты на ед. волы
+      purpose: валидация улыбки
+    - name: theta
+      type: float
+      unit: пункты в день
+      purpose: валидация
+    - name: num_trades
+      type: int
+      unit: шт
+      purpose: фильтр ликвидности
+    - name: volume_today
+      type: int
+      unit: контрактов
+      purpose: фильтр ликвидности, вес при интерполяции
+    - name: open_positions
+      type: int
+      unit: контрактов
+      purpose: условие для модели, валидация
+    - name: settle_price
+      type: float
+      unit: пункты
+      purpose: консистентный EOD-снимок
+    - name: snapshot_time
+      type: timestamp
+      unit: '-'
+      purpose: время среза
+    endpoints:
+    - GET iss/derivative/optionsmarkets/options
+    - GET iss/engines/futures/markets/options/orderbook
+    - GET iss/statistics/engines/futures/markets/options/assets/{asset}/optionboard
+    - GET iss/statistics/engines/futures/markets/options/assets/{asset}/openpositions
+    - GET iss/statistics/engines/futures/markets/options/assets/{asset}/volumes
+    - GET iss/history/derivative/quotes
+    - GET iss/history/engines/futures/markets/options/securities/{secid}
+    - 'опционный калькулятор MOEX API: греки, теорцена, IV'
+  futures_snapshot:
+    description: Цены фьючерсов FORTS по всем сериям, синхронно с опционным срезом
+    fields:
+    - name: secid
+      type: str
+      unit: '-'
+      purpose: код фьючерса
+    - name: best_bid
+      type: float
+      unit: пункты
+      purpose: форвард F(T) для moneyness k=ln(K/F)
+    - name: best_ask
+      type: float
+      unit: пункты
+      purpose: форвард
+    - name: last_price
+      type: float
+      unit: пункты
+      purpose: форвард
+    - name: settle_price
+      type: float
+      unit: пункты
+      purpose: EOD-консистентность
+    - name: expiration_date
+      type: date
+      unit: '-'
+      purpose: связь серии опциона с серией фьючерса
+    - name: basis_spot
+      type: float
+      unit: пункты
+      purpose: контроль корректности форварда
+    endpoints:
+    - GET iss/engines/futures/markets/... (quotes, orderbook)
+    - GET iss/history/derivative/quotes
+  underlying_spot:
+    description: Базовые активы и индексы для условий (conditioning) модели
+    fields:
+    - name: ticker
+      type: str
+      unit: '-'
+      purpose: IMOEX, RTSI, USD000000, CNYRUB и т. п.
+    - name: ohlc
+      type: float
+      unit: ед.
+      purpose: open, high, low, close — доходности r, r^2
+    - name: returns_log
+      type: float
+      unit: '-'
+      purpose: 'производное: лог-доходности'
+    - name: realized_vol
+      type: float
+      unit: годовых, доля
+      purpose: 'производное: RV по внутридневным данным, валидация HAR-бейслайна'
+    endpoints:
+    - GET iss/engines/stock/... (marketdata, history)
+  microstructure:
+    required: false
+    description: Микроструктура для фильтрации живых страйков
+    fields:
+    - name: orderbook_l1_l2
+      type: json
+      unit: '-'
+      purpose: ширина спреда в долях цены и в IV-пространстве
+    - name: trade_tape
+      type: json
+      unit: '-'
+      purpose: попадание last в бид/аск, кластеры сделок
+    endpoints:
+    - GET iss/engines/futures/markets/options/orderbook
+    - GET .../trades
+  rates:
+    description: Реализованные ставки Банка России (факт до даты t) и дисконтирование. Фьючерсные
+      цены сюда не используются и реализованную историю не восстанавливают
+    fields:
+    - name: cb_key_rate
+      type: float
+      unit: '% годовых'
+      purpose: дисконтирование премиальных опционов
+    - name: ruonia
+      type: float
+      unit: '% годовых'
+      purpose: дисконтирование
+    - name: ofz_curve
+      type: dict[tenor -> yield]
+      unit: '% годовых'
+      purpose: кривая доходностей для длинных серий
+    - name: source
+      type: str
+      unit: '-'
+      purpose: источник факта (cbr_soap или csv экспорта ЦБ)
+    endpoints:
+    - 'GET cbr.ru/hd_base/ruonia/ (публичная история RUONIA с экспортом)'
+    - 'GET cbr.ru/hd_base/keyrate/ (история ключевой ставки ЦБ)'
+    - 'SOAP DailyInfo.asmx: KeyRate / Ruonia'
+    - 'CSV --rates-csv (date,ruonia,key_rate; формат живого экспорта подтвердить на первом прогоне)'
+  rates_implied:
+    description: Рыночные ожидания будущих ставок из срочного рынка ISS. Не история ставок
+      и не замена rates — цена фьючерса на дату t содержит только ожидание вперёд
+    separation_rule: rates = реализованный факт ЦБ до t; rates_implied = ожидания после t;
+      таблицы не смешивать, фьючерс не использовать как источник реализованной RUONIA/KeyRate
+    contract_families:
+    - code: KK (KEYRATE)
+      purpose: фьючерс на индекс ключевой ставки; два ближайших контракта, экспирация в плановые
+        даты заседаний ЦБ; implied_rate = SETTLEPRICE (пункты = % годовых)
+    - code: RR, полный код RUON (RUON-<мм>.<гг>)
+      purpose: фьючерс на среднюю ставку RUONIA за месяц; implied_rate = 100 - SETTLEPRICE;
+        серия помесячно, ближайшие контракты
+    - code: RF (RUONIA)
+      purpose: фьючерс на индекс RUONIA с 19.05.2026; implied_rate напрямую не инвертируется,
+        производный признак — изменение индекса между днями (index_change)
+    liquidity:
+      min_volume: 1
+      min_open_interest: 1
+      min_num_trades: 1
+    selection:
+      max_contracts_keyrate: 2
+      max_contracts_ruonia_average: 12
+      max_contracts_ruonia_index: 4
+    fields:
+    - name: trade_date
+      type: date
+      unit: '-'
+      purpose: дата среза (TRADEDATE истории фьючерсов)
+    - name: secid
+      type: str
+      unit: '-'
+      purpose: код фьючерса KK*/RR*/RF*
+    - name: instrument_type
+      type: enum[keyrate_futures,ruonia_average_futures,ruonia_index_futures]
+      unit: '-'
+      purpose: семейство процентного фьючерса
+    - name: settle_price
+      type: float
+      unit: пункты
+      purpose: SETTLEPRICE истории фьючерсов
+    - name: volume_today
+      type: int
+      unit: контрактов
+      purpose: VOLUME, флаг ликвидности
+    - name: open_positions
+      type: int
+      unit: контрактов
+      purpose: OPENPOSITION, флаг ликвидности
+    - name: implied_rate
+      type: float
+      unit: '% годовых'
+      purpose: KK — settle; RUON — 100-settle; RF — NaN (уровень индекса не является ставкой)
+    - name: spread_implied_vs_current
+      type: float
+      unit: п.п.
+      purpose: KK минус текущая ключевая ставка ЦБ; RUON минус текущая RUONIA (факт из rates)
+    - name: days_to_expiration
+      type: int
+      unit: дни
+      purpose: календарные дни от trade_date до expiration_date
+    - name: dte_to_meeting
+      type: int
+      unit: дни
+      purpose: дни до целевого планового заседания ЦБ из calendar_reference.cbr_meeting_dates
+        (для KK — заседание экспирации; для прочих — ближайшее заседание после trade_date)
+    - name: index_change
+      type: float
+      unit: пункты индекса
+      purpose: только RF — изменение settle к предыдущему торговому дню того же SECID
+    - name: is_liquid
+      type: bool
+      purpose: ликвидность по объёму/OI/сделкам (конфиг rates_implied)
+    endpoints:
+    - 'GET iss/history/engines/futures/markets/forts/securities?date= (уже собирается в futures_snapshot, фильтр KK/RR/RF)'
+  rvi:
+    description: Индекс волатильности RVI — скалярный индикатор риска в conditioning
+    fields:
+    - name: rvi_value
+      type: float
+      unit: пункты
+      purpose: аналог VIX
+    - name: history_since
+      type: date
+      unit: '-'
+      purpose: ряд с 2013-11 на всю глубину истории
+    - name: recompute_freq_sec
+      type: int
+      unit: сек
+      purpose: биржа пересчитывает каждые 15 сек; частоту срезов брать кратной
+  calendar_reference:
+    description: Календарь и справочники
+    items:
+    - name: trading_calendar
+      purpose: праздники, отменённые вечерние сессии, переносы; корректный расчёт DTE
+    - name: clearing_schedule
+      purpose: расписание клирингов срочного рынка
+    - name: securities_directory
+      purpose: базовый актив, тип, лот, шаг цены, тип исполнения, даты листинга/делистинга
+    - name: expirations_schedule
+      purpose: ось T поверхности
+    - name: spec_history
+      purpose: история изменений спецификаций; разбивать данные на эпохи
+    - name: option_to_future_map
+      purpose: таблица связей опцион -> фьючерс -> базовый актив
+    cbr_meeting_dates:
+    - '2026-02-13'
+    - '2026-03-20'
+    - '2026-04-24'
+    - '2026-06-19'
+    - '2026-07-24'
+    - '2026-09-11'
+    - '2026-10-23'
+    - '2026-12-18'
+    - '2027-02-12'
+    - '2027-03-19'
+    - '2027-04-30'
+    - '2027-06-11'
+    - '2027-07-30'
+    - '2027-09-10'
+    - '2027-10-22'
+    - '2027-12-17'
+    cbr_meeting_calendar_source: 'https://www.cbr.ru/dkp/cal_mp/ (календарь решений по ключевой ставке; пополнять по годам)'
+  data_quality:
+    flags:
+    - name: is_halted
+      type: bool
+      purpose: приостановки торгов
+    - name: is_no_session
+      type: bool
+      purpose: дни без торгов
+    - name: iv_mismatch_flag
+      type: bool
+      purpose: 'собственная IV vs биржевая: расхождение > 2 п.п. -> карантин страйка'
+    - name: is_liquid
+      type: bool
+      purpose: результат фильтра ликвидности
+    - name: mask_interpolated
+      type: bool
+      purpose: ячейка поверхности заполнена интерполяцией
+    filters:
+      liquidity:
+      - min_volume
+      - min_open_interest
+      - bid/ask != 0
+      - spread <= threshold
+      - delta in [0.05, 0.95]
+      tenor_window:
+        near_expiration_drop_days: 7-10
+        far_tail: обрезка по ликвидности
+      weekly_series: исключить из целевой поверхности на старте, оставить в данных для фильтрации
+    epochs:
+    - '2014'
+    - 2022 (обвал, приостановка РТС-опционов)
+    - переход на премиальные контракты
+    - 2024-2025
+    - '2026-03-23 (новая методика RVI: непрерывный пересчёт в течение всего дня,
+      включая вечернюю сессию; ряды RVI до/после в одном z-score не смешивать)'
+  derived_tensors:
+    description: Что уходит в модель после конвейера
+    items:
+    - name: ivs_surface
+      shape: '[moneyness x tenor]'
+      note: SVI-параметры или прямая интерполяция по живым страйкам; лог-moneyness
+    - name: conditions
+      note: EWMA прошлых поверхностей, r, r^2, уровень RVI, день недели, дни до ближайшей экспирации
+    - name: masks
+      note: 'маски пропусков: живые/интерполированные ячейки'
+    - name: metadata
+      note: актив, сессия, тип дня — для регуляризации и стратификации сплитов
+  splits:
+    method: stratified by epochs
+    suggested:
+      train: 70%
+      val: 15%
+      test: 15%
+    note: не перемешивать эпохи между train и test
+iss_base_url: https://iss.moex.com/iss/
+licensing_note: Публичный ISS — для ознакомления; коммерческое использование и real-time — по подписке
+  MOEX
