@@ -2530,16 +2530,21 @@ def load_config(path: str | None) -> dict:
     return {}
 
 
-def _load_directories(client: ISSClient, config: dict) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+def _load_directories(client: ISSClient, config: dict, assets_filter: list[str] | None = None,
+                      need_series: bool = True) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Справочники один раз на прогон: опционы, фьючерсы, серии (текущая доска; для EOD-истории
-    обогащение истёкших инструментов ограничено парсером кодов — см. README, раздел ограничений)."""
+    обогащение истёкших инструментов ограничено парсером кодов — см. README, раздел ограничений).
+
+    Серии нужны только активам с опционами и только когда собираются опции/IV: фьючерсные
+    ASSETCODE без опционов (KK/RR/RF/MXI/...) их не требуют. При assets_filter (CLI --assets)
+    серии тянутся только по этим активам — иначе сотни запросов по всему рынку."""
     opt_dir = load_board_directory(client, OPTIONS_BOARD_PATH)
     fut_dir = load_board_directory(client, FUTURES_BOARD_PATH)
-    # серии нужны только активам с опционами: фьючерсные ASSETCODE без опционов
-    # (KK/RR/RF/MXI/...) справочник серий не требуют, а тянуть их по всем — сотни запросов
     asset_codes = set()
-    if not opt_dir.empty and "ASSETCODE" in opt_dir.columns:
+    if need_series and not opt_dir.empty and "ASSETCODE" in opt_dir.columns:
         asset_codes = {str(a) for a in opt_dir["ASSETCODE"].dropna().unique()}
+        if assets_filter:
+            asset_codes &= {str(a) for a in assets_filter}
     series_dir = load_series_directory(client, sorted(asset_codes)) if asset_codes else pd.DataFrame()
     log.info("справочники: опционы=%d, фьючерсы=%d, серии=%d (активов: %d)",
              len(opt_dir), len(fut_dir), len(series_dir), len(asset_codes))
@@ -2618,7 +2623,9 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     d0 = date.fromisoformat(args.from_date)
     d1 = date.fromisoformat(args.till_date)
     tables = args.tables
-    opt_dir, fut_dir, series_dir = _load_directories(client, config)
+    _assets = [a.strip() for a in (args.assets or "").split(",") if a.strip()]
+    _need_series = "options" in tables or ("iv" in tables or not getattr(args, "no_iv", False))
+    opt_dir, fut_dir, series_dir = _load_directories(client, config, _assets or None, _need_series)
     _maybe_cbr(args, args.from_date, args.till_date)
     if "rvi" in tables:
         args._rvi_cache = load_rvi_range(client, args.from_date, args.till_date, getattr(args, "rvi_csv", None))
@@ -2685,7 +2692,10 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     now = _now_msk()
     ds = now.date().isoformat()
     log.info("live-срез %s, фаза клиринга: %s (МСК)", now.strftime("%Y-%m-%d %H:%M:%S"), snapshot_phase(now))
-    _, _, series_dir = _load_directories(client, config)
+    _assets_live = [a.strip() for a in (args.assets or "").split(",") if a.strip()]
+    _need_series_live = "options" in args.tables or ("iv" in args.tables
+                                                     or not getattr(args, "no_iv", False))
+    _, _, series_dir = _load_directories(client, config, _assets_live or None, _need_series_live)
     _maybe_cbr(args, ds, ds)
     if "rvi" in args.tables:
         args._rvi_cache = load_rvi_range(client, ds, ds, getattr(args, "rvi_csv", None))

@@ -28,7 +28,6 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
     env:
       EOD_DATE: ${{ inputs.eod_date || '2026-10-01' }}
       OPTIONS_DATE: ${{ inputs.options_date || '2025-06-02' }}
@@ -121,28 +120,26 @@ jobs:
         continue-on-error: true
 
       - name: Diagnose RVI path
-        timeout-minutes: 10
         run: |
-          python -u moex_ivs_collector.py --diagnose-rvi 2>&1 | tee probe/diagnose_rvi.log
+          timeout 300 python -u moex_ivs_collector.py --diagnose-rvi 2>&1 | tee probe/diagnose_rvi.log
         continue-on-error: true
 
       - name: EOD sample options/futures
         run: |
-          python -u moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
-            --tables options,futures --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
+          timeout 900 python -u moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
+            --tables options,futures --no-iv --no-cbr --assets Si,RI,Eu,BR --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
         continue-on-error: true
 
       - name: EOD sample rate futures (KK/RR/RF)
         run: |
-          python -u moex_ivs_collector.py --mode eod --from "${EOD_DATE}" --till "${EOD_DATE}" \
+          timeout 900 python -u moex_ivs_collector.py --mode eod --from "${EOD_DATE}" --till "${EOD_DATE}" \
             --tables futures,rates_implied --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_rates_${EOD_DATE}.log"
         continue-on-error: true
 
       - name: Probe RR history depth by date
-        timeout-minutes: 15
         continue-on-error: true
         run: |
-          python -u - <<'PY' 2>&1 | tee probe/rr_depth.log
+          timeout 600 python -u - <<'PY' 2>&1 | tee probe/rr_depth.log
           import pandas as pd
           from moex_ivs_collector import ISSClient, collect_futures_history
           client = ISSClient()
