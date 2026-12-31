@@ -198,10 +198,12 @@ def snapshot_phase(dt_msk: datetime) -> str:
     return "night"
 
 
-NUMERIC_OPTIONS = ["STRIKE", "best_bid", "best_ask", "last_price", "settle_price",
+NUMERIC_OPTIONS = ["STRIKE", "best_bid", "best_ask", "last_price", "settle_price", "settle_price_day",
+                   "wap_price", "trade_value", "central_strike",
                    "theor_price", "iv_exchange", "delta", "gamma", "vega", "theta",
                    "underlying_settle_price"]
-NUMERIC_FUTURES = ["best_bid", "best_ask", "last_price", "settle_price", "open", "high", "low", "close"]
+NUMERIC_FUTURES = ["best_bid", "best_ask", "last_price", "settle_price", "settle_price_rub", "high_bid",
+                   "low_offer", "swap_rate", "open", "high", "low", "close"]
 
 OPTIONS_SCHEMA = [
     "trade_date", "secid", "shortname", "underlying_future", "underlying_asset",
@@ -209,12 +211,15 @@ OPTIONS_SCHEMA = [
     "contract_kind", "exercise_style",
     "best_bid", "best_ask", "last_price", "last_trade_time", "theor_price", "iv_exchange",
     "delta", "gamma", "vega", "theta", "num_trades", "volume_today", "open_positions",
-    "settle_price", "underlying_settle_price", "underlying_spot_ticker", "snapshot_time", "snapshot_basis",
+    "settle_price", "settle_price_day", "wap_price", "trade_value", "central_strike",
+    "underlying_type", "underlying_settle_price", "underlying_spot_ticker", "snapshot_time", "snapshot_basis",
     "snapshot_phase", "era", "is_halted", "is_liquid", "iv_mismatch_flag", "dte", "is_near_expiry",
 ]
 FUTURES_SCHEMA = ["trade_date", "secid", "shortname", "best_bid", "best_ask", "last_price",
-                  "settle_price", "open", "high", "low", "close", "volume_today", "num_trades",
-                  "open_positions", "expiration_date", "expiration_is_approx", "underlying_asset",
+                  "settle_price", "settle_price_rub", "high_bid", "low_offer", "swap_rate",
+                  "open", "high", "low", "close", "volume_today", "num_trades",
+                  "open_positions", "expiration_date", "expiration_is_approx", "last_trade_date",
+                  "is_quote_suspicious", "underlying_asset",
                   "snapshot_time", "snapshot_basis", "snapshot_phase", "era", "dte", "is_near_expiry"]
 
 
@@ -734,6 +739,10 @@ def _enrich_options(out: pd.DataFrame, directory: pd.DataFrame, series_dir: pd.D
                 out.loc[m, "expiration_is_approx"] = False
         if "UNDERLYINGSETTLEPRICE" in dirinfo.columns:
             out["underlying_settle_price"] = to_num(dirinfo["UNDERLYINGSETTLEPRICE"])
+        if "CENTRALSTRIKE" in dirinfo.columns:
+            out["central_strike"] = to_num(dirinfo["CENTRALSTRIKE"])
+        if "UNDERLYINGTYPE" in dirinfo.columns:
+            out["underlying_type"] = dirinfo["UNDERLYINGTYPE"]
         if "ASSETCODE" in dirinfo.columns:
             out["_assetcode_dir"] = dirinfo["ASSETCODE"]
         if "UNDERLYINGASSET" in dirinfo.columns:
@@ -768,6 +777,10 @@ def _enrich_options(out: pd.DataFrame, directory: pd.DataFrame, series_dir: pd.D
             stype_hint.append(None)
         if k is None:
             k, s = r.get("_kind_hint"), r.get("_style_hint")
+        if not k and r.get("underlying_type") in ("F", "S"):
+            # UNDERLYINGTYPE справочника: F — на фьючерс, S — на спот (подсказка слабее серии/K:
+            # для валютных премиальных ISS исторически отдавал ошибочный F — см. README)
+            k, s = ("margined_futures", "american") if r.get("underlying_type") == "F" else ("premium", "european")
         if not k:
             k, s = contract_policy_of(r.get("underlying_asset"), config)
         kind.append(k)
@@ -809,6 +822,8 @@ def _finalize_options(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _finalize_futures(df: pd.DataFrame) -> pd.DataFrame:
+    if "is_quote_suspicious" in df.columns:
+        df["is_quote_suspicious"] = df["is_quote_suspicious"].fillna(False).astype(bool)
     df = df.reindex(columns=FUTURES_SCHEMA)
     for c in NUMERIC_FUTURES + ["volume_today", "num_trades", "open_positions", "dte"]:
         if c in df.columns:
@@ -911,6 +926,9 @@ def collect_options_history(client: ISSClient, d: str, directory: pd.DataFrame,
     out["open_positions"] = col_num(df, "OPENPOSITION", "OPENPOSITIONS", "OPENINTEREST")
     out["last_price"] = no_zero(col_num(df, "CLOSE", "LASTPRICE", "LAST"))
     out["theor_price"] = col_num(df, "THEOR_PRICE", "THEORPRICE", "THEORYPRICE")
+    out["settle_price_day"] = col_num(df, "SETTLEPRICEDAY")   # теорцена дневного клиринга (бенчмарк IV)
+    out["wap_price"] = col_num(df, "WAPRICE")
+    out["trade_value"] = col_num(df, "VALUE")
     for c in ["best_bid", "best_ask", "last_trade_time", "iv_exchange",
               "delta", "gamma", "vega", "theta", "underlying_settle_price"]:
         out[c] = float("nan")   # в истории ISS этих полей нет; их даёт live-срез
@@ -923,6 +941,22 @@ def collect_options_history(client: ISSClient, d: str, directory: pd.DataFrame,
     out["is_halted"] = out["settle_price"].isna()
     return _finalize_options(out)
 
+
+def _futures_sanity(df: pd.DataFrame) -> pd.DataFrame:
+    """Проверка качества фьючерса: SETTLEPRICE должна лежать в дневном коридоре
+    [HIGHBID, LOWOFFER] (наилучшая цена спроса/предложения дня); выход за коридор —
+    подозрительная цена (флаг, не удаление)."""
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+    bad = pd.Series(False, index=df.index)
+    if {"settle_price", "high_bid", "low_offer"} <= set(df.columns):
+        st, hb, lo = df["settle_price"], df["high_bid"], df["low_offer"]
+        bad |= st.notna() & hb.notna() & lo.notna() & ((st < hb) | (st > lo))
+        bad |= st.notna() & hb.notna() & lo.isna() & (st < hb)
+        bad |= st.notna() & lo.notna() & hb.isna() & (st > lo)
+    df["is_quote_suspicious"] = bad
+    return df
 
 def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
                             config: dict, assetcode: str | None = None) -> pd.DataFrame:
@@ -943,6 +977,11 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
 
     out = pd.DataFrame({"trade_date": d, "secid": df.get("SECID", ""), "shortname": df.get("SHORTNAME", "")})
     out["settle_price"] = col_num(df, "SETTLEPRICE", "SETTLEMENTPRICE")
+    out["settle_price_rub"] = col_num(df, "SETTLEPRICE_RUB")
+    out["high_bid"] = no_zero(col_num(df, "HIGHBID"))
+    out["low_offer"] = no_zero(col_num(df, "LOWOFFER"))
+    out["swap_rate"] = col_num(df, "SWAPRATE")
+    out["last_trade_date"] = df[pick(df, "LASTTRADEDATE")].astype(str).str[:10] if pick(df, "LASTTRADEDATE") else float("nan")
     out["open"] = no_zero(col_num(df, "OPEN"))
     out["high"] = no_zero(col_num(df, "HIGH"))
     out["low"] = no_zero(col_num(df, "LOW"))
@@ -957,7 +996,9 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
     parsed = out["secid"].map(lambda s: parse_future_code(str(s), d)).apply(pd.Series)
     out["underlying_asset"] = parsed[0]
     out["expiration_date"] = parsed[1]
-    out["expiration_is_approx"] = parsed[1].notna()
+    _exp_hist = out["last_trade_date"].where(out["last_trade_date"].astype(str).str.match(r"\d{4}-\d{2}-\d{2}"))
+    out["expiration_date"] = _exp_hist.fillna(out["expiration_date"])
+    out["expiration_is_approx"] = out["expiration_date"].isna() | out["expiration_date"].eq(parsed[1])
     if directory is not None and not directory.empty and "SECID" in directory.columns:
         dirinfo = directory.drop_duplicates("SECID").set_index("SECID").reindex(out["secid"])
         dirinfo.index = out.index
@@ -974,7 +1015,7 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
     out["snapshot_basis"] = "eod_history_evening_clearing_settle"
     out["snapshot_phase"] = "evening_clearing"
     out["era"] = out["trade_date"].map(lambda t: era_of(str(t), config))
-    return _finalize_futures(out)
+    return _finalize_futures(_futures_sanity(out))
 
 
 def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFrame:
@@ -1270,6 +1311,8 @@ def collect_options_live(client: ISSClient, config: dict, directory: pd.DataFram
     out["volume_today"] = col_num(df, "VOLTODAY", "VOLUME")
     out["open_positions"] = col_num(df, "OPENPOSITION", "OPENPOSITIONS")
     out["underlying_settle_price"] = col_num(df, "UNDERLYINGSETTLEPRICE")
+    out["central_strike"] = col_num(df, "CENTRALSTRIKE")
+    out["underlying_type"] = df[pick(df, "UNDERLYINGTYPE")] if pick(df, "UNDERLYINGTYPE") else float("nan")
     out["strike"] = col_num(df, "STRIKE")
     ecol = pick(df, "LASTTRADEDATE", "EXPIREDATE", "EXPIRATIONDATE")
     out["expiration_date"] = df[ecol].astype(str).str[:10] if ecol else float("nan")
@@ -1308,6 +1351,11 @@ def collect_futures_live(client: ISSClient, config: dict, assetcodes: list[str] 
     out["best_ask"] = no_zero(col_num(df, "OFFER", "BESTASK", "ASK"))
     out["last_price"] = no_zero(col_num(df, "LAST", "LASTPRICE"))
     out["settle_price"] = col_num(df, "SETTLEPRICE_CLR", "SETTLEPRICE", "LASTSETTLEPRICE")
+    out["settle_price_rub"] = col_num(df, "SETTLEPRICE_RUB")
+    out["high_bid"] = no_zero(col_num(df, "HIGHBID"))
+    out["low_offer"] = no_zero(col_num(df, "LOWOFFER"))
+    out["swap_rate"] = col_num(df, "SWAPRATE")
+    out["last_trade_date"] = df[pick(df, "LASTTRADEDATE")].astype(str).str[:10] if pick(df, "LASTTRADEDATE") else float("nan")
     for c in ["open", "high", "low"]:
         out[c] = no_zero(col_num(df, c.upper()))
     out["close"] = no_zero(col_num(df, "LAST"))
@@ -1325,7 +1373,7 @@ def collect_futures_live(client: ISSClient, config: dict, assetcodes: list[str] 
     out["snapshot_basis"] = "live_board_delayed15min"
     out["snapshot_phase"] = snapshot_phase(now)
     out["era"] = out["trade_date"].map(lambda t: era_of(str(t), config))
-    return _finalize_futures(out)
+    return _finalize_futures(_futures_sanity(out))
 
 
 # ---------------------------------------------------------------- модуль пересчёта IV (Black-76 / Black-Scholes)
@@ -1476,9 +1524,9 @@ def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
     cols = ["trade_date", "secid", "underlying_asset", "underlying_future", "underlying_spot_ticker",
             "callput", "strike", "expiration_date", "expiration_is_approx", "series_type",
             "contract_kind", "exercise_style", "dte", "forward", "forward_source", "moneyness",
-            "rate_used", "rate_source", "settle_price", "best_bid", "best_ask", "mid_price",
-            "iv_bid", "iv_ask", "iv_mid", "iv_settle", "iv_primary", "iv_exchange", "theor_price",
-            "delta", "gamma", "vega", "theta", "iv_mismatch_flag", "is_liquid", "is_near_expiry",
+            "rate_used", "rate_source", "settle_price", "settle_price_day", "best_bid", "best_ask", "mid_price",
+            "iv_bid", "iv_ask", "iv_mid", "iv_settle", "iv_settlepriceday", "iv_primary", "iv_exchange", "theor_price",
+            "delta", "gamma", "vega", "theta", "iv_mismatch_flag", "suspicious_iv", "is_liquid", "is_near_expiry",
             "cell_valid", "invalid_reason", "snapshot_time", "snapshot_phase", "era"]
     if options is None or options.empty:
         return pd.DataFrame(columns=cols)
@@ -1554,6 +1602,11 @@ def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
                 reasons.append("цена не даёт IV (ниже внутренней/выше рынка)")
         else:
             primary = None
+        # бенчмарк EOD: IV из SETTLEPRICEDAY (теорцена дневного клиринга) против IV из SETTLEPRICE
+        iv_spd = solve_iv(float(d["settle_price_day"]), F, float(K), T, is_call, discount) \
+            if pd.notna(d.get("settle_price_day")) and float(d.get("settle_price_day") or 0) > 0 and F and not pd.isna(F) and T else None
+        suspicious_iv = bool(ivs["iv_settle"] is not None and iv_spd is not None
+                             and abs(ivs["iv_settle"] - iv_spd) > IV_MISMATCH_PP)
         iv_ex = d.get("iv_exchange")
         mismatch = False
         if primary is not None and pd.notna(iv_ex):
@@ -1565,7 +1618,7 @@ def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
         is_liquid = bool(d.get("is_liquid")) if pd.notna(d.get("is_liquid")) else False
         delta_ok = pd.notna(greeks["delta"]) and liq_cfg["delta_min"] <= abs(greeks["delta"]) <= liq_cfg["delta_max"]
         cell_valid = bool(primary is not None and F and not pd.isna(F) and dte is not None
-                          and dte > near_days and is_liquid and delta_ok and not mismatch)
+                          and dte > near_days and is_liquid and delta_ok and not mismatch and not suspicious_iv)
         if primary is not None:
             if not is_liquid:
                 reasons.append("неликвиден по фильтрам ликвидности")
@@ -1575,6 +1628,8 @@ def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
                 reasons.append("дельта вне [0.05,0.95]")
             if mismatch:
                 reasons.append("карантин: своя IV против биржевой расходится >2 п.п.")
+            if suspicious_iv:
+                reasons.append("suspicious_iv: IV(settle) против IV(SETTLEPRICEDAY) >2 п.п.")
         fwd_val = float(F) if F and not pd.isna(F) else float("nan")
         rows.append({
             "trade_date": d.get("trade_date"), "secid": d.get("secid"),
@@ -1588,12 +1643,13 @@ def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
             "moneyness": math.log(float(K) / fwd_val) if fwd_val and pd.notna(K) and K > 0 else float("nan"),
             "rate_used": rate if d.get("contract_kind") == "premium" else 0.0,
             "rate_source": rate_source if d.get("contract_kind") == "premium" else "",
-            "settle_price": d.get("settle_price"), "best_bid": bid, "best_ask": ask, "mid_price": mid,
+            "settle_price": d.get("settle_price"), "settle_price_day": d.get("settle_price_day"),
+            "best_bid": bid, "best_ask": ask, "mid_price": mid,
             "iv_bid": ivs["iv_bid"], "iv_ask": ivs["iv_ask"], "iv_mid": ivs["iv_mid"],
-            "iv_settle": ivs["iv_settle"], "iv_primary": primary,
+            "iv_settle": ivs["iv_settle"], "iv_settlepriceday": iv_spd, "iv_primary": primary,
             "iv_exchange": float(iv_ex) if pd.notna(iv_ex) else float("nan"),
             "theor_price": d.get("theor_price"), **greeks,
-            "iv_mismatch_flag": bool(mismatch), "is_liquid": is_liquid,
+            "iv_mismatch_flag": bool(mismatch), "suspicious_iv": suspicious_iv, "is_liquid": is_liquid,
             "is_near_expiry": bool(dte is not None and dte <= near_days),
             "cell_valid": cell_valid, "invalid_reason": "; ".join(reasons),
             "snapshot_time": d.get("snapshot_time"), "snapshot_phase": d.get("snapshot_phase"),
@@ -1601,7 +1657,7 @@ def compute_iv_snapshot(options: pd.DataFrame, futures: pd.DataFrame,
         })
     iv = pd.DataFrame(rows, columns=cols)
     for c in ["strike", "forward", "moneyness", "settle_price", "best_bid", "best_ask", "mid_price",
-              "iv_bid", "iv_ask", "iv_mid", "iv_settle", "iv_primary", "iv_exchange", "theor_price",
+              "iv_bid", "iv_ask", "iv_mid", "iv_settle", "iv_settlepriceday", "iv_primary", "iv_exchange", "theor_price",
               "delta", "gamma", "vega", "theta", "dte"]:
         iv[c] = to_num(iv[c])
     return iv
@@ -1627,9 +1683,16 @@ def _log_iv_quality(iv: pd.DataFrame) -> None:
     for asset, g in iv.groupby(iv["underlying_asset"].fillna("(нет)")):
         both = g[g["iv_primary"].notna() & g["iv_exchange"].notna()]
         msg = f"iv_snapshot {asset}: {len(g)} строк, валидных ячеек {int(g['cell_valid'].sum())}, карантин {int(g['iv_mismatch_flag'].sum())}"
+        if "suspicious_iv" in g.columns:
+            msg += f", suspicious_iv {int(g['suspicious_iv'].sum())}"
         if len(both):
             med = float((both["iv_primary"] - both["iv_exchange"]).abs().median()) * 100
             msg += f", медианное |своя-IV − IV биржи| = {med:.2f} п.п. по {len(both)} страйкам"
+        spd = g[g["iv_settle"].notna() & g.get("iv_settlepriceday", pd.Series(dtype=float)).notna()] \
+            if "iv_settlepriceday" in g.columns else g.iloc[0:0]
+        if len(spd):
+            med2 = float((spd["iv_settle"] - spd["iv_settlepriceday"]).abs().median()) * 100
+            msg += f", медианное |IV(settle) − IV(SETTLEPRICEDAY)| = {med2:.2f} п.п. по {len(spd)} страйкам"
         log.info(msg)
 
 
@@ -1695,6 +1758,8 @@ def log_coverage(table: str, d: str, df: pd.DataFrame) -> None:
     msg = f"{table} {d}: {len(df)} строк"
     if "is_liquid" in df.columns:
         msg += f", ликвидных {int(df['is_liquid'].fillna(False).sum())}"
+    if "is_quote_suspicious" in df.columns:
+        msg += f", подозрительных цен {int(df['is_quote_suspicious'].fillna(False).sum())}"
     log.info(msg)
     if "underlying_asset" in df.columns:
         for asset, g in df.groupby(df["underlying_asset"].fillna("(нет актива)")):
@@ -2002,7 +2067,7 @@ def selftest() -> None:
                "expiration_date": "2026-03-19", "expiration_is_approx": True, "series_type": "quarterly",
                "contract_kind": "margined_futures", "exercise_style": "american",
                "best_bid": float("nan"), "best_ask": float("nan"), "last_price": float("nan"),
-               "theor_price": float("nan"), "iv_exchange": float("nan"), "settle_price": settle,
+               "theor_price": float("nan"), "iv_exchange": float("nan"), "settle_price": settle, "settle_price_day": float("nan"),
                "underlying_settle_price": 80000.0, "num_trades": 5, "volume_today": 100,
                "open_positions": 50, "snapshot_time": "2026-01-12 18:30:00",
                "snapshot_phase": "evening_clearing", "era": "2026", "is_liquid": True, "dte": 66,
@@ -2044,6 +2109,19 @@ def selftest() -> None:
     assert abs(prow["iv_settle"] - 0.25) < 1e-4 and prow["forward_source"] == "spot" and prow["cell_valid"], prow
 
 
+
+    # --- санити фьючерса: settle вне [HIGHBID, LOWOFFER] -> подозрительная цена
+    ftest = _futures_sanity(pd.DataFrame({"settle_price": [100.0, 100.0, 100.0],
+                                          "high_bid": [90.0, 110.0, float("nan")],
+                                          "low_offer": [105.0, 120.0, 95.0]}))
+    assert list(ftest["is_quote_suspicious"]) == [False, True, True], ftest
+
+    # --- suspicious_iv: IV(settle)=20% против IV(SETTLEPRICEDAY)=35% -> флаг и невалидная ячейка
+    susp_row = _opt("Si80000BC6", "CALL", 80000.0, black_price(F0, 80000.0, T1, 0.20, True),
+                    settle_price_day=black_price(F0, 80000.0, T1, 0.35, True))
+    ivsusp = compute_iv_snapshot(pd.DataFrame([susp_row]), futs, None, None, {})
+    assert ivsusp.iloc[0]["suspicious_iv"] and not ivsusp.iloc[0]["cell_valid"], ivsusp.iloc[0]
+
     # --- CBR SOAP: парсер датасетов по реальным формам KeyRate/Ruonia, конверт запроса
     kr_xml = ("<root><KR><DateMet>2023-01-01T00:00:00</DateMet><Rate>7.5</Rate></KR>"
               "<KR><DateMet>2023-06-01T00:00:00</DateMet><Rate>8,5</Rate></KR></root>")
@@ -2067,9 +2145,9 @@ def selftest() -> None:
             for K in (75000.0, 80000.0, 85000.0):
                 for cp, ml in (("CALL", "F"), ("PUT", "R")):      # июнь-2025: F=call, R=put
                     liquid = int(K) != 75000
+                    _px = round(black_price(F0, K, T0, 0.20, cp == "CALL"), 3)
                     rows.append([d, f"Si{int(K)}B{ml}5", "ROPD", None, None, None, None, None,
-                                 100 if liquid else 0, 500, None,
-                                 round(black_price(F0, K, T0, 0.20, cp == "CALL"), 3), None, None, None, None,
+                                 100 if liquid else 0, 500, None, _px, None, _px, None, None,
                                  5 if liquid else 0])
             return cols, rows
 
@@ -2107,10 +2185,10 @@ def selftest() -> None:
                 return {"history": {"columns": cols, "data": rows}}
             if p == FUTURES_HISTORY_PATH:
                 cols = ["TRADEDATE", "SECID", "OPEN", "HIGH", "LOW", "CLOSE", "SETTLEPRICE",
-                        "VOLUME", "OPENPOSITION", "NUMTRADES"]
+                        "VOLUME", "OPENPOSITION", "NUMTRADES", "SETTLEPRICE_RUB", "HIGHBID", "LOWOFFER", "SWAPRATE"]
                 d = params.get("date", "2025-06-02")
-                rows = [[d, "SiM5", 79900, 80100, 79800, 80050, 80000.0, 1000, 100000, 50],
-                        [d, "SiU5", 80400, 80600, 80300, 80550, 80500.0, 200, 30000, 10]]
+                rows = [[d, "SiM5", 79900, 80100, 79800, 80050, 80000.0, 1000, 100000, 50, 80000.0, 79950.0, 80020.0, 0.0],
+                        [d, "SiU5", 80400, 80600, 80300, 80550, 80500.0, 200, 30000, 10, 80500.0, 80400.0, 80600.0, 0.0]]
                 return {"history": {"columns": cols, "data": rows}}
             if "index/securities/IMOEX" in p:
                 return {"history": {"columns": ["TRADEDATE", "CLOSE"], "data": [["2025-06-02", 3200.0]]}}
