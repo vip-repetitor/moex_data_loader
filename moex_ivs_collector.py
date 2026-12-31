@@ -84,6 +84,13 @@ FUTURES_BOARD_PATH = "engines/futures/markets/forts/securities"
 SERIES_PATH = "statistics/engines/futures/markets/options/series"
 # [П] история значений индекса без указания доски: history/engines/stock/markets/index/securities/<SECID>
 INDEX_HISTORY_TMPL = "history/engines/stock/markets/index/securities/{secid}"
+# [П] (верификация внешнего канала, docshub/ISS reference) доска опционов по активу:
+# только ближайшие серии, без bid/offer, С открытым интересом
+OPTBOARD_STATS_TMPL = "statistics/engines/futures/markets/options/assets/{asset}/optionboard"
+# [П] MOEX Options Calculator API (публичный, OpenAPI; iss.moex.com/iss/apps/option-calc/v1/docs):
+# любая серия, греки/IV/теорцена, без OI. Формы ответа — по модели OptionBoardRow
+# сгенерированного Go-клиента (acidsailor/moexoptcalc).
+OPTCALC_BASE = "apps/option-calc/v1"
 # RVI — индекс волатильности (код индекса RVI, методика MOEX a6322; история свободно
 # отдаётся через ISS — см. README). Первый путь — подтверждённый паттерн индексов [П]/[К для RVI],
 # остальные — fallback-кандидаты [К].
@@ -240,15 +247,15 @@ class ISSClient:
             time.sleep(wait)
         self._last_call = time.monotonic()
 
-    def get_json(self, path: str, params: dict | None = None, retries: int | None = None) -> dict:
+    def get_json(self, path: str, params: dict | None = None, retries: int | None = None, raw: bool = False) -> dict:
         """GET одного эндпоинта ISS с ретраями, экспоненциальным бэкоффом и уважением к Retry-After."""
         retries = self.retries if retries is None else retries
         url = self.base_url + path.lstrip("/")
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        if not url.endswith((".json", ".xml", ".csv")) and "?" not in url:
+        if not raw and not url.endswith((".json", ".xml", ".csv")) and "?" not in url:
             url += ".json"
-        elif "?" not in url:
+        elif not raw and "?" not in url:
             url += ".json"
         last_err: Exception | None = None
         for attempt in range(retries):
@@ -1340,6 +1347,146 @@ def _now_msk() -> datetime:
     return datetime.now(MSK)
 
 
+def _upper_cols(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [str(c).upper() for c in df.columns]
+    return df
+
+
+def collect_statistics_optionboard(client: ISSClient, asset: str) -> pd.DataFrame:
+    """Statistics-доска актива: ближайшие серии, OI по инструментам (без bid/offer).
+
+    Колонки ответа фиксируем в логе (DEBUG) — точный состав не подтверждён документацией,
+    маппинг ниже защитный (SECID + OPENPOSITION/VOLUME кандидатами).
+    """
+    path = OPTBOARD_STATS_TMPL.format(asset=asset)
+    try:
+        js = client.get_json(path, {"iss.meta": "off"})
+    except Exception as e:  # noqa: BLE001
+        log.warning("optionboard statistics %s: %s", asset, e)
+        return pd.DataFrame()
+    df = _upper_cols(block_to_df(js))
+    if df.empty:
+        log.info("optionboard statistics %s: пусто", asset)
+        return df
+    log.debug("optionboard statistics %s: колонки %s", asset, list(df.columns))
+    return df
+
+
+def _calc_series_codes(client: ISSClient, asset: str) -> list[tuple[str, str]]:
+    """Список серий option-calc по активу: [(optionseries_code, дата экспирации)]."""
+    path = f"{OPTCALC_BASE}/assets/{asset}/optionseries"
+    try:
+        payload = client.get_json(path, {"iss.meta": "off"}, raw=True)
+    except Exception as e:  # noqa: BLE001
+        log.warning("option-calc серии %s: %s", asset, e)
+        return []
+    rows = payload if isinstance(payload, list) else None
+    if rows is None and isinstance(payload, dict):
+        for k in ("data", "optionseries", "series"):
+            if isinstance(payload.get(k), list):
+                rows = payload[k]
+                break
+    if not rows:
+        return []
+    df = _upper_cols(pd.DataFrame(rows))
+    code_col = pick(df, "OPTIONSERIES_CODE", "OPTION_SERIES_CODE", "CODE", "NAME", "SERIES_CODE")
+    if not code_col:
+        return []
+    exp_col = pick(df, "EXPIRING_DATE", "EXPIRATION_DATE", "EXPIREDATE")
+    out = []
+    for r in df.itertuples(index=False):
+        d = r._asdict()
+        out.append((str(d[code_col]), str(d[exp_col])[:10] if exp_col and pd.notna(d.get(exp_col)) else ""))
+    return out
+
+
+def collect_calc_boards(client: ISSClient, asset: str, wanted_expirations: set[str]) -> pd.DataFrame:
+    """Доски option-calc по сериям актива: греки/IV/теорцена (volatility в API — проценты).
+
+    Ответ GET .../optionseries/{code}/optionboard: {"call": [OptionBoardRow], "put": [...]}.
+    """
+    series_codes = _calc_series_codes(client, asset)
+    if wanted_expirations:
+        filtered = [(c, e) for c, e in series_codes if not e or e in wanted_expirations]
+        series_codes = filtered or series_codes
+    frames = []
+    for code, _exp in series_codes[:20]:
+        path = f"{OPTCALC_BASE}/assets/{asset}/optionseries/{code}/optionboard"
+        try:
+            payload = client.get_json(path, {"iss.meta": "off"}, raw=True)
+        except Exception as e:  # noqa: BLE001
+            log.warning("option-calc доска %s/%s: %s", asset, code, e)
+            continue
+        if not isinstance(payload, dict):
+            continue
+        for side_key, cp in (("call", "CALL"), ("put", "PUT")):
+            rows = payload.get(side_key)
+            if rows:
+                f = _upper_cols(pd.DataFrame(rows))
+                f["_CALC_CALLPUT"] = cp
+                frames.append(f)
+    if not frames:
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True)
+    log.info("option-calc %s: греки по %d строкам досок", asset, len(out))
+    return out
+
+
+def _merge_live_boards(client: ISSClient, out: pd.DataFrame, assetcodes: list[str] | None) -> pd.DataFrame:
+    """Live-мерж досок (верификация п.5): marketdata даёт BID/OFFER/LAST/объём,
+    statistics optionboard — OI ближайших серий, option-calc — греки/IV/теорцену любой серии.
+    Доски без OI/грек дополняют только пустые ячейки базовой доски."""
+    if out.empty or "secid" not in out.columns:
+        return out
+    out = out.copy()
+    assets = assetcodes or sorted({str(a) for a in out.get("underlying_asset", pd.Series(dtype=str)).dropna().unique()})
+    for asset in assets:
+        if not asset or asset == "nan":
+            continue
+        # --- OI из statistics-доски
+        stats = collect_statistics_optionboard(client, asset)
+        if not stats.empty and "SECID" in stats.columns:
+            oi_col = pick(stats, "OPENPOSITION", "OPEN_POSITION", "OPENPOSITIONS")
+            vol_col = pick(stats, "VOLTODAY", "VOLUME")
+            smap = stats.drop_duplicates("SECID").set_index(stats["SECID"].astype(str).str.upper())
+            if oi_col:
+                add = out["secid"].astype(str).str.upper().map(to_num(smap[oi_col])).rename("_oi_stats")
+                m = out["open_positions"].isna() & add.notna() if "open_positions" in out else add.notna()
+                out.loc[m, "open_positions"] = add[m]
+            if vol_col and "volume_today" in out:
+                addv = out["secid"].astype(str).str.upper().map(to_num(smap[vol_col])).rename("_vol_stats")
+                m = out["volume_today"].isna() & addv.notna()
+                out.loc[m, "volume_today"] = addv[m]
+        # --- греки/IV/теорцена из option-calc
+        exps = set(out.loc[out["underlying_asset"].astype(str) == str(asset), "expiration_date"].astype(str).str[:10]) \
+            if "expiration_date" in out.columns else set()
+        calc = collect_calc_boards(client, asset, exps)
+        if calc.empty or "SECID" not in calc.columns:
+            continue
+        cmap = calc.drop_duplicates("SECID").set_index(calc["SECID"].astype(str).str.upper())
+        key = out["secid"].astype(str).str.upper()
+        for ours, theirs in [("delta", "DELTA"), ("gamma", "GAMMA"), ("vega", "VEGA"), ("theta", "THETA")]:
+            if theirs in cmap.columns and ours in out.columns:
+                vals = to_num(key.map(cmap[theirs])) if theirs in cmap else pd.Series(float("nan"), index=out.index)
+                m = out[ours].isna() & vals.notna()
+                out.loc[m, ours] = vals[m]
+        if "THEORPRICE" in cmap.columns and "theor_price" in out.columns:
+            vals = to_num(key.map(cmap["THEORPRICE"]))
+            m = out["theor_price"].isna() & vals.notna()
+            out.loc[m, "theor_price"] = vals[m]
+        if "VOLATILITY" in cmap.columns and "iv_exchange" in out.columns:
+            vals = to_num(key.map(cmap["VOLATILITY"])) / 100.0     # в API — проценты
+            m = out["iv_exchange"].isna() & vals.notna()
+            out.loc[m, "iv_exchange"] = vals[m]
+        if "STRIKE" in cmap.columns and "strike" in out.columns:
+            vals = to_num(key.map(cmap["STRIKE"]))
+            m = out["strike"].isna() & vals.notna()
+            out.loc[m, "strike"] = vals[m]
+    return out
+
+
+
 def collect_options_live(client: ISSClient, config: dict, directory: pd.DataFrame,
                          series_dir: pd.DataFrame, assetcodes: list[str] | None = None) -> pd.DataFrame:
     """Текущий срез доски: BID/OFFER, LAST, VOLTODAY, OPENPOSITION + справочный блок.
@@ -1399,6 +1546,12 @@ def collect_options_live(client: ISSClient, config: dict, directory: pd.DataFram
     out["snapshot_basis"] = "live_board_delayed15min"
     out["snapshot_phase"] = snapshot_phase(now)
     out["iv_mismatch_flag"] = False
+    # мерж досок: OI — statistics optionboard, греки/IV/теорцена — option-calc (п.5 верификации)
+    if not getattr(client, "_no_board_merge", False):
+        out = _merge_live_boards(client, out, assetcodes)
+    log.info("options live: строк %d, с дельтой %d, с биржевой IV %d",
+             len(out), int(out["delta"].notna().sum()) if "delta" in out else 0,
+             int(out["iv_exchange"].notna().sum()) if "iv_exchange" in out else 0)
     # справочник доски уже в ответе — используем его как directory (без лишнего запроса)
     dir_src = directory if directory is not None and not directory.empty else df
     out = _enrich_options(out, dir_src, series_dir, now.date().isoformat(), config)
@@ -2224,17 +2377,37 @@ def selftest() -> None:
                                  5 if liquid else 0])
             return cols, rows
 
-        def get_json(self, path, params=None, retries=None):
+        def get_json(self, path, params=None, retries=None, **kw):
             p = path.strip("/")
-            if p == OPTIONS_BOARD_PATH:      # справочник опционов (только securities)
+            if "option-calc" in p:
+                if p.endswith("/optionseries"):
+                    return [{"optionseries_code": "Si-6.25M190625XA", "expiring_date": "2025-06-19"}]
+                if "optionboard" in p:
+                    return {"call": [{"secid": "Si80000BF5", "strike": 80000.0, "bid": 100.0, "offer": 104.0,
+                                      "delta": 0.5, "gamma": 0.001, "vega": 120.0, "theta": -3.0,
+                                      "theorprice": 102.0, "volatility": 20.0, "numtrades": 3}],
+                            "put": [{"secid": "Si80000BR5", "strike": 80000.0, "delta": -0.5,
+                                      "theorprice": 98.0, "volatility": 20.5}]}
+                return {}
+            if p.endswith("/optionboard"):   # statistics-доска: только OI ближайших серий
+                return {"optionboard": {"columns": ["SECID", "OPENPOSITION"],
+                                         "data": [["Si80000BF5", 777], ["Si80000BR5", 555]]}}
+            if p == OPTIONS_BOARD_PATH:      # справочник опционов; с marketdata — live-доска
                 cols = ["SECID", "SHORTNAME", "OPTIONTYPE", "STRIKE", "LASTTRADEDATE", "ASSETCODE",
-                        "UNDERLYINGASSET", "UNDERLYINGSETTLEPRICE", "SETTLEPRICE_CLR"]
+                        "UNDERLYINGASSET", "UNDERLYINGSETTLEPRICE", "SETTLEPRICE_CLR",
+                        "CENTRALSTRIKE", "UNDERLYINGTYPE"]
                 rows = []
                 for K in (75000, 80000, 85000):
                     for ot, ml in (("C", "F"), ("P", "R")):
                         rows.append([f"Si{K}B{ml}5", f"Si-6.25M190625{ot}A{K}", ot, K,
-                                     "2025-06-19", "Si", "SiM5", 80000.0, 100.0])
-                return {"securities": {"columns": cols, "data": rows}}
+                                     "2025-06-19", "Si", "SiM5", 80000.0, 100.0, 80000.0, "F"])
+                payload = {"securities": {"columns": cols, "data": rows}}
+                if "marketdata" in str((params or {}).get("iss.only", "")):
+                    payload["marketdata"] = {"columns": ["SECID", "BID", "OFFER", "LAST", "VOLTODAY",
+                                                          "OPENPOSITION", "NUMTRADES"],
+                                              "data": [["Si80000BF5", 100.0, 104.0, 102.0, 10, None, 3],
+                                                       ["Si80000BR5", 90.0, 95.0, 92.0, 7, None, 2]]}
+                return payload
             if p == FUTURES_BOARD_PATH:
                 return {"securities": {"columns": ["SECID", "SHORTNAME", "ASSETCODE", "LASTTRADEDATE"],
                                         "data": [["SiM5", "Si-6.25", "Si", "2025-06-19"],
@@ -2301,6 +2474,14 @@ def selftest() -> None:
                                           pd.DataFrame(), pd.DataFrame(), {})
     assert list(_rep["trade_date"]) == ["2025-06-02", "2025-06-03"], _rep
     assert _rep.iloc[0]["strike"] == 80000.0 and _rep.iloc[0]["callput"] == "CALL", _rep.iloc[0]
+
+
+    # --- live: мерж досок (marketdata + statistics OI + option-calc греки/IV)
+    live = collect_options_live(_FakeISS(), {}, pd.DataFrame(), pd.DataFrame(), ["Si"])
+    bf = live[live["secid"] == "Si80000BF5"].iloc[0]
+    assert bf["best_bid"] == 100.0 and bf["best_ask"] == 104.0 and bf["open_positions"] == 777, bf
+    assert bf["delta"] == 0.5 and abs(bf["iv_exchange"] - 0.20) < 1e-9 and bf["theor_price"] == 102.0, bf
+    assert bf["central_strike"] == 80000.0 and bf["underlying_type"] == "F", bf
 
     print("selftest OK")
 
