@@ -1,0 +1,319 @@
+name: MOEX live probe
+
+on:
+  push:
+    branches:
+      - arena/9178da91-moex-data-loader
+    paths:
+      - .github/workflows/moex-live-probe.yml
+      - moex_ivs_collector.py
+      - ddpm_ivs_dataset_spec.yaml
+      - requirements.txt
+  workflow_dispatch:
+    inputs:
+      eod_date:
+        description: Дата процентных фьючерсов (KK/RR/RF)
+        required: false
+        default: "2026-10-01"
+      options_date:
+        description: Дата EOD-сэмпла опционов/фьючерсов
+        required: false
+        default: "2025-06-02"
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      EOD_DATE: ${{ inputs.eod_date || '2026-10-01' }}
+      OPTIONS_DATE: ${{ inputs.options_date || '2025-06-02' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Russian Trusted CA for MOEX ISS
+        run: |
+          mkdir -p certs
+          curl -fsSL -o certs/russian_trusted_root_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
+          curl -fsSL -o certs/russian_trusted_sub_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt
+          for f in certs/russian_trusted_root_ca_pem.crt certs/russian_trusted_sub_ca_pem.crt; do
+            openssl x509 -in "$f" -out "$f.new" 2>/dev/null || openssl x509 -inform DER -in "$f" -out "$f.new"
+            mv "$f.new" "$f"
+          done
+          FP=$(openssl x509 -in certs/russian_trusted_root_ca_pem.crt -noout -fingerprint -sha256 | cut -d= -f2)
+          echo "Russian Trusted Root CA SHA256 fingerprint: $FP"
+          test "$FP" = "D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31"
+          cat /etc/ssl/certs/ca-certificates.crt certs/russian_trusted_root_ca_pem.crt certs/russian_trusted_sub_ca_pem.crt > certs/moex_ca_bundle.pem
+          python -c "import ssl; ssl.create_default_context(cafile='certs/moex_ca_bundle.pem'); print('CA bundle OK')"
+          echo "MOEX_ISS_CA=$GITHUB_WORKSPACE/certs/moex_ca_bundle.pem" >> "$GITHUB_ENV"
+          echo "SSL_CERT_FILE=$GITHUB_WORKSPACE/certs/moex_ca_bundle.pem" >> "$GITHUB_ENV"
+          sudo cp certs/russian_trusted_root_ca_pem.crt /usr/local/share/ca-certificates/russian_trusted_root_ca.crt
+          sudo cp certs/russian_trusted_sub_ca_pem.crt /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt
+          sudo update-ca-certificates
+
+      - name: Probe ISS endpoints (curl + JSON summary)
+        run: |
+          mkdir -p probe
+          python -u - <<'PY'
+          import json, os, ssl, urllib.request, urllib.error
+          from pathlib import Path
+          _ctx = None
+          try:
+              _ctx = (ssl.create_default_context(cafile=os.environ["MOEX_ISS_CA"])
+                      if os.environ.get("MOEX_ISS_CA") else None)
+          except Exception as e:
+              print("CA bundle failed, falling back to system trust store:", repr(e))
+          base = "https://iss.moex.com/iss/"
+          urls = {
+              "engines": "engines.json",
+              "search_KKZ6": "securities.json?q=KKZ6&iss.json=extended&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_RFZ6": "securities.json?q=RFZ6&iss.json=extended&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_RRF6": "securities.json?q=RRF6&iss.json=extended&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_KEYRATE": "securities.json?q=KEYRATE&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "search_RUONIA": "securities.json?q=RUONIA&iss.meta=off&securities.columns=secid,shortname,name,type,group,primary_boardid",
+              "sec_KKZ6": "securities/KKZ6.json?iss.json=extended&iss.meta=off",
+              "sec_RFZ6": "securities/RFZ6.json?iss.json=extended&iss.meta=off",
+            "rvi_description": "securities/RVI.json?iss.meta=off&iss.only=description",
+              "index_boards": "engines/stock/markets/index/boards.json?iss.meta=off",
+          }
+          outdir = Path("probe"); outdir.mkdir(exist_ok=True)
+          for name, rel in urls.items():
+              url = base + rel
+              print(f"== {name}: {url}", flush=True)
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "ivs-collector-live-probe"})
+                  with urllib.request.urlopen(req, timeout=30, context=_ctx) as resp:
+                      raw = resp.read()
+                      print("status", resp.status, "bytes", len(raw))
+                  (outdir / f"{name}.json").write_bytes(raw)
+                  data = json.loads(raw.decode("utf-8", errors="replace"))
+                  if isinstance(data, dict):
+                      for k, v in data.items():
+                          if isinstance(v, dict) and "columns" in v:
+                              rows = v.get("data") or []
+                              print(f"  block {k}: {len(rows)} rows; columns={v.get('columns')}")
+                              if rows:
+                                  print(f"  first row: {rows[0]}")
+                          elif k == "description" and isinstance(v, dict):
+                              print(f"  block {k}: columns={v.get('columns')} rows={len(v.get('data') or [])}")
+                              for r in (v.get("data") or [])[:20]:
+                                  print("   ", r)
+                  elif isinstance(data, list):
+                      print(f"  list len={len(data)}; first={data[0] if data else None}")
+              except Exception as e:
+                  print("FAILED:", repr(e))
+          PY
+        continue-on-error: true
+
+      - name: Diagnose RVI path
+        run: |
+          timeout 300 python -u moex_ivs_collector.py --diagnose-rvi 2>&1 | tee probe/diagnose_rvi.log
+        continue-on-error: true
+
+      - name: EOD sample options/futures
+        run: |
+          timeout 900 python -u moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
+            --tables options,futures --no-cbr --assets Si,RI,Eu,BR --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
+        continue-on-error: true
+
+      - name: EOD sample rate futures (KK/RR/RF)
+        run: |
+          timeout 900 python -u moex_ivs_collector.py --mode eod --from "${EOD_DATE}" --till "${EOD_DATE}" \
+            --tables futures,rates_implied --no-iv --no-cbr --out data/raw 2>&1 | tee "probe/collector_rates_${EOD_DATE}.log"
+        continue-on-error: true
+
+      - name: Probe RR history depth by date
+        continue-on-error: true
+        run: |
+          timeout 1200 python -u - <<'PY' 2>&1 | tee probe/rr_depth.log
+          import pandas as pd
+          from moex_ivs_collector import ISSClient, collect_futures_history
+          client = ISSClient()
+          dates = ["2024-09-30", "2024-12-30", "2025-02-14", "2025-04-15", "2025-06-02",
+                   "2025-06-24", "2025-06-26", "2025-06-27", "2025-07-15", "2025-10-01", "2026-06-15", "2026-10-01"]
+          for d in dates:
+              try:
+                  df = collect_futures_history(client, d, None, {})
+                  if df is None or df.empty:
+                      print(f"RR_DEPTH {d}: total=0 rr=0")
+                      continue
+                  rr = df[df["secid"].astype(str).str.upper().str.startswith("RR")]
+                  items = [(str(r.secid), float(r.settle_price) if pd.notna(r.settle_price) else None,
+                            int(r.volume_today) if pd.notna(r.volume_today) else None)
+                           for r in rr.itertuples(index=False)] if not rr.empty else []
+                  print(f"RR_DEPTH {d}: total={len(df)} rr={len(rr)} items={items[:14]}", flush=True)
+              except Exception as e:
+                  print(f"RR_DEPTH {d}: FAILED {e!r}", flush=True)
+          PY
+
+      - name: Summarize collected sample
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import pandas as pd
+          root = Path("data/raw")
+          print("files:")
+          for p in sorted(root.rglob("*")):
+              if p.is_file():
+                  print(p, p.stat().st_size)
+          for table in ("futures_snapshot", "options_snapshot", "rates_implied"):
+              for p in sorted(root.glob(f"{table}/date=*/*/*.parquet"))[:50]:
+                  try:
+                      df = pd.read_parquet(p)
+                  except Exception as e:
+                      print(p, "PARQUET ERROR", repr(e)); continue
+                  print(f"\n{p}: {len(df)} rows")
+                  print("columns:", list(df.columns))
+                  cols = [c for c in ["secid", "underlying_asset", "settle_price", "volume_today", "open_positions", "implied_rate", "instrument_type", "index_change"] if c in df.columns]
+                  if cols:
+                      print(df[cols].head(10).to_string(index=False))
+          PY
+        continue-on-error: true
+
+      - name: Build concise probe report
+        run: |
+          python -u - <<'PY'
+          import json
+          from pathlib import Path
+          import pandas as pd
+          lines = []
+          lines.append("## MOEX live probe report")
+          lines.append("")
+          lines.append(f"Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}")
+          lines.append(f"Branch: `${{ github.ref_name }}`  SHA: `${{ github.sha }}`")
+          lines.append("")
+          lines.append("### Files")
+          for d in ("probe", "data/raw"):
+              p = Path(d)
+              if p.exists():
+                  for f in sorted(p.rglob("*")):
+                      if f.is_file():
+                          lines.append(f"- {f} ({f.stat().st_size} B)")
+              lines.append("")
+
+          def trunc(x, n=700):
+              t = str(x).replace(chr(10), " ")
+              return t[:n] + ("..." if len(t) > n else "")
+
+          lines.append("### ISS endpoints (JSON probe)")
+          for jf in sorted(Path("probe").glob("*.json")):
+              lines.append(f"#### {jf.stem}.json")
+              try:
+                  data = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+              except Exception as e:
+                  lines.append(f"parse failed: {e!r}")
+                  continue
+              if isinstance(data, dict):
+                  for k, v in data.items():
+                      if isinstance(v, dict) and "columns" in v:
+                          rows = v.get("data") or []
+                          lines.append(f"- block `{k}`: {len(rows)} rows; columns={v.get('columns')}")
+                          if rows:
+                              lines.append(f"  first: `{trunc(rows[0])}`")
+                              if k in ("securities", "description"):
+                                  for r in rows[1:4]:
+                                      lines.append(f"  next: `{trunc(r, 400)}`")
+                      elif k == "description" and isinstance(v, dict):
+                          rows = v.get("data") or []
+                          lines.append(f"- block `description`: {len(rows)} rows; columns={v.get('columns')}")
+                          for r in rows[:25]:
+                              lines.append(f"  `{trunc(r, 300)}`")
+              elif isinstance(data, list):
+                  lines.append(f"- list: {len(data)} items; first=`{trunc(data[0] if data else None, 400)}`")
+              lines.append("")
+          lines.append("### Collector log highlights")
+          keys = ("WARNING", "ERROR", "пуст", "строк", "rates_implied", "options_snapshot", "futures_snapshot", "endpoint", "RVI", "справочники", "RR_DEPTH")
+          for lf in sorted(Path("probe").glob("*.log")):
+              lines.append(f"#### {lf.name}")
+              try:
+                  txt = lf.read_text(encoding="utf-8", errors="replace").splitlines()
+              except Exception as e:
+                  lines.append(f"read failed: {e!r}"); continue
+              sel = [x for x in txt if any(k in x for k in keys)]
+              for x in sel[-90:]:
+                  lines.append(f"`{trunc(x, 500)}`")
+              if len(txt) > len(sel):
+                  lines.append("  ... tail ...")
+                  for x in txt[-12:]:
+                      lines.append(f"`{trunc(x, 500)}`")
+              lines.append("")
+          lines.append("### run_report.csv")
+          for rp in sorted(Path("data/raw").rglob("run_report.csv")):
+              lines.append(f"#### {rp}")
+              lines.append("```csv")
+              lines.append(rp.read_text(encoding="utf-8", errors="replace")[:5000])
+              lines.append("```")
+          lines.append("### Sample partitions")
+          root = Path("data/raw")
+          def show(pattern, cols, n=40):
+              files = sorted(root.glob(pattern))
+              lines.append(f"#### {pattern}: {len(files)} files")
+              for f in files[:20]:
+                  try:
+                      df = pd.read_parquet(f)
+                  except Exception as e:
+                      lines.append(f"- {f}: PARQUET ERROR {e!r}"); continue
+                  lines.append(f"- {f}: {len(df)} rows; columns={list(df.columns)}")
+                  cc = [c for c in cols if c in df.columns] or list(df.columns)[:8]
+                  if cc and len(df):
+                      lines.append("```")
+                      lines.append(df[cc].head(n).to_string(index=False))
+                      lines.append("```")
+          show("iv_snapshot/date=*/*/*.parquet",
+               ["secid", "underlying_asset", "iv_own", "iv_exchange", "iv_diff", "iv_mismatch_flag", "is_liquid"])
+          show("rates_implied/date=*/*.parquet",
+               ["secid", "instrument_type", "underlying_asset", "settle_price", "volume_today", "open_positions",
+                "implied_rate", "implied_ruonia_fwd_pct", "ruonia_fwd_crosscheck_flag", "spread_implied_vs_current",
+                "days_to_expiration", "dte_to_meeting", "is_liquid", "index_change", "expiration_date", "history_epoch"])
+          show("futures_snapshot/date=*/*/*.parquet",
+               ["secid", "shortname", "underlying_asset", "settle_price", "volume_today", "open_positions",
+                "num_trades", "expiration_date", "last_trade_date"], n=15)
+          show("options_snapshot/date=*/*/*.parquet",
+               ["secid", "underlying_asset", "callput", "strike", "settle_price", "volume_today", "open_positions", "expiration_date"], n=8)
+          report = chr(10).join(lines)
+          if len(report) > 60000:
+              report = report[:60000] + chr(10) + "...[truncated in comment; full logs in artifact]"
+          Path("probe/report.md").write_text(report, encoding="utf-8")
+          print(report[:4000])
+          PY
+
+      - name: Publish report to PR comment
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -s probe/report.md ]; then echo "no report"; exit 0; fi
+          cat probe/report.md >> "$GITHUB_STEP_SUMMARY" || true
+          echo "report bytes: $(wc -c < probe/report.md)"
+          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open" --jq "[.[] | select(.head.ref == \"${GITHUB_REF_NAME}\") | .number] | first // empty")
+          echo "PR_NUMBER='${PR_NUMBER}'"
+          if [ -n "$PR_NUMBER" ]; then
+            gh pr comment "$PR_NUMBER" --body-file probe/report.md || gh issue create --title "MOEX live probe ${GITHUB_SHA}" --body-file probe/report.md
+          else
+            gh issue create --title "MOEX live probe ${GITHUB_SHA}" --body-file probe/report.md
+          fi
+
+      - name: Upload probe artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: moex-live-probe
+          path: |
+            probe/
+            data/raw/
+          if-no-files-found: warn
+          retention-days: 14

@@ -8,6 +8,11 @@ meta:
     со снимком фьючерсов той же серии.
   - EOD-снимки обязательны, внутридневные (15 мин / 1 мин) желательны.
   - Все числовые поля хранить с явными NaN для пропусков; не заполнять нулями.
+  - 'ЖАДНЫЙ РЕЖИМ СБОРА: сборщик пишет ВСЁ, что вернул ISS (все страйки/серии/колонки), без отбора по
+    ликвидности и без лимитов числа серий; фильтры data_quality выражены флагами в тех же таблицах
+    (is_liquid/has_trades/oi_zero/is_far_wing/is_near_expiry), очередные *_liquid-таблицы НЕ создаются.
+    Отбор для поверхностей делает потребитель. Колоночный минимум — req fields; прочие колонки ISS
+    сохраняются как есть и перечислены в raw_extra_columns каждой таблицы.'
   - 'Формат хранения: parquet, партиционирование по дате и базовому активу.'
 assets:
   underlyings_options:
@@ -144,6 +149,33 @@ tables:
       type: timestamp
       unit: '-'
       purpose: время среза
+    - name: has_trades
+      type: bool
+      unit: '-'
+      purpose: 'факт торгов (volume_today>0 или num_trades>0); жадный режим — флаг, не фильтр'
+    - name: oi_zero
+      type: bool
+      unit: '-'
+      purpose: 'open_positions равен 0 (состояние рынка, НЕ качество записи; не путать с карантином)'
+    - name: is_far_wing
+      type: bool
+      unit: '-'
+      purpose: 'крылья улыбки: |delta|<0.02 или >0.98, где дельта известна (live option-calc; EOD — после расчёта IV); иначе false'
+    - name: source
+      type: enum[eod_history,repair_history,statistics,option-calc,merged,marketdata]
+      unit: '-'
+      purpose: источник строки (live-мерж досок по всем сериям хотя бы одного источника; EOD — история ?date=)
+    raw_extra_columns:
+    - {name: TRADEDATE, type: date, purpose: 'как отдаёт ISS (дубль trade_date, без преобразований)'}
+    - {name: BOARDID, type: str, purpose: 'доска инструмента как есть'}
+    - {name: OPEN, type: float, purpose: 'цена открытия как есть'}
+    - {name: HIGH, type: float, purpose: 'макс. цена сессии как есть'}
+    - {name: LOW, type: float, purpose: 'мин. цена сессии как есть'}
+    - {name: OPENPOSITIONVALUE, type: float, purpose: 'OI в рублях как есть'}
+    - {name: CHANGE, type: float, purpose: 'изменение цены как есть'}
+    - {name: QTY, type: float, purpose: 'кол-во контрактов как есть'}
+    - {name: '(прочие колонки блоков securities/marketdata live-доски)', type: mixed,
+      purpose: 'все колонки досок, не натянутые в fields, сохраняются как есть (жадный режим); отсутствующее — NaN'}
     endpoints:
     - GET iss/derivative/optionsmarkets/options
     - GET iss/engines/futures/markets/options/orderbook
@@ -184,6 +216,24 @@ tables:
       type: float
       unit: пункты
       purpose: контроль корректности форварда
+    - name: is_liquid
+      type: bool
+      unit: '-'
+      purpose: 'результат фильтра ликвидности data_quality (флаг; строки не удаляются)'
+    - name: has_trades
+      type: bool
+      unit: '-'
+      purpose: 'факт торгов (volume_today>0 или num_trades>0); жадный режим — флаг, не фильтр'
+    - name: oi_zero
+      type: bool
+      unit: '-'
+      purpose: 'open_positions равен 0 (состояние рынка, НЕ качество записи)'
+    raw_extra_columns:
+    - {name: TRADEDATE, type: date, purpose: 'как отдаёт ISS (дубль trade_date, без преобразований)'}
+    - {name: BOARDID, type: str, purpose: 'доска инструмента как есть'}
+    - {name: VALUE, type: float, purpose: 'оборот за день как есть (в истории натянут не был)'}
+    - {name: '(прочие колонки блоков securities/marketdata live-доски)', type: mixed,
+      purpose: 'все колонки досок, не натянутые в fields, сохраняются как есть (жадный режим); отсутствующее — NaN'}
     endpoints:
     - GET iss/engines/futures/markets/... (quotes, orderbook)
     - GET iss/history/derivative/quotes
@@ -261,16 +311,32 @@ tables:
       purpose: фьючерс на среднюю ставку RUONIA за месяц; implied_rate = 100 - SETTLEPRICE;
         серия помесячно, ближайшие контракты
     - code: RF (RUONIA)
-      purpose: фьючерс на индекс RUONIA с 19.05.2026; implied_rate напрямую не инвертируется,
-        производный признак — изменение индекса между днями (index_change)
+      purpose: фьючерс на индекс RUONIA с 19.05.2026; implied_rate напрямую не инвертируется (NaN),
+        производные — index_change и implied_ruonia_fwd_pct из соседней пары RF
+        ((RF_next/RF_prev)**(365/days_between)-1)*100 с кросс-чеком против RR на перекрытии
     liquidity:
       min_volume: 1
       min_open_interest: 1
       min_num_trades: 1
     selection:
-      max_contracts_keyrate: 2
+      # ЖАДНЫЙ РЕЖИМ: сборщик пишет ВСЕ серии каждого семейства (включая прошлые месяцы, если ISS
+      # их ещё отдаёт). Значения ниже — рекомендации ПОТРЕБИТЕЛЮ для downstream-отбора, не лимиты сбора.
+      consumer_hint_max_contracts_keyrate: 2
+      consumer_hint_max_contracts_ruonia_average: 12
+      consumer_hint_max_contracts_ruonia_index: 4
+      max_contracts_keyrate: 2          # legacy-ключи конфига (совместимость); сборщиком больше не применяются
       max_contracts_ruonia_average: 12
       max_contracts_ruonia_index: 4
+      ruonia_fwd_tolerance_pp: 2.0
+    rollover_rule: 'SECID хранится в каждой строке; динамику строить только внутри серии
+      (settle_change/implied_rate_change к предыдущему торговому дню того же SECID);
+      между сериями сравнивать только в один календарный день по срезу; ряды разных серий подряд не склеивать'
+    history_depth:
+      KK: 'торги с 29.09.2026; на обучающий период истории нет, эпоху размечать отдельно и не закладывать
+        в conditions признаки, требующие постоянного покрытия'
+      RF: 'торги с 19.05.2026; то же правило эпох и покрытия'
+      RR: 'серии как минимум с 2024 (RUON-9.24); торги прерывались, возобновление 26.06.2025;
+        живой скан 31.12.2026: 12 серий на датах 2024-09-30..2025-10-01 (перерыва перед 26.06.2025 пробы не показали), на 2026-10-01 серий RR нет — середину 2026 уточнить следующим прогоном; разрыв размечать эпохой, не добором'
     fields:
     - name: trade_date
       type: date
@@ -300,6 +366,26 @@ tables:
       type: float
       unit: '% годовых'
       purpose: KK — settle; RUON — 100-settle; RF — NaN (уровень индекса не является ставкой)
+    - name: implied_ruonia_fwd_pct
+      type: float
+      unit: '% годовых'
+      purpose: только RF на строке prev — ((RF_next/RF_prev)**(365/days_between)-1)*100 по соседней паре серий
+    - name: ruonia_fwd_crosscheck_flag
+      type: bool
+      unit: '-'
+      purpose: расхождение RF-форвардной RUONIA со средним RR на перекрытии превышает ruonia_fwd_tolerance_pp
+    - name: series_rank
+      type: int
+      unit: '-'
+      purpose: ранг серии в срезе дня внутри семейства; идентификатор серии — только secid
+    - name: settle_change
+      type: float
+      unit: пункты
+      purpose: изменение settle к предыдущему торговому дню того же SECID (внутрисерийная динамика)
+    - name: history_epoch
+      type: str
+      unit: '-'
+      purpose: эпоха глубины семейства (keyrate_live / ruonia_index_live / ruonia_average_pre_resumption или post_resumption)
     - name: spread_implied_vs_current
       type: float
       unit: п.п.
@@ -383,7 +469,16 @@ tables:
       purpose: 'собственная IV vs биржевая: расхождение > 2 п.п. -> карантин страйка'
     - name: is_liquid
       type: bool
-      purpose: результат фильтра ликвидности
+      purpose: результат фильтра ликвидности (флаг в таблицах; сборщик строки не удаляет)
+    - name: has_trades
+      type: bool
+      purpose: 'факт торгов дня (volume/num_trades>0) — состояние рынка, не качество записи'
+    - name: oi_zero
+      type: bool
+      purpose: 'открытый интерес равен 0 — состояние рынка, не карантин'
+    - name: is_far_wing
+      type: bool
+      purpose: 'крылья улыбки по |delta| (где дельта известна)'
     - name: mask_interpolated
       type: bool
       purpose: ячейка поверхности заполнена интерполяцией
