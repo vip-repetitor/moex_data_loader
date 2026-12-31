@@ -51,10 +51,15 @@ jobs:
           mkdir -p certs
           curl -fsSL -o certs/russian_trusted_root_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
           curl -fsSL -o certs/russian_trusted_sub_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt
+          for f in certs/russian_trusted_root_ca_pem.crt certs/russian_trusted_sub_ca_pem.crt; do
+            openssl x509 -in "$f" -out "$f.new" 2>/dev/null || openssl x509 -inform DER -in "$f" -out "$f.new"
+            mv "$f.new" "$f"
+          done
           FP=$(openssl x509 -in certs/russian_trusted_root_ca_pem.crt -noout -fingerprint -sha256 | cut -d= -f2)
           echo "Russian Trusted Root CA SHA256 fingerprint: $FP"
           test "$FP" = "D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31"
           cat /etc/ssl/certs/ca-certificates.crt certs/russian_trusted_root_ca_pem.crt certs/russian_trusted_sub_ca_pem.crt > certs/moex_ca_bundle.pem
+          python -c "import ssl; ssl.create_default_context(cafile='certs/moex_ca_bundle.pem'); print('CA bundle OK')"
           echo "MOEX_ISS_CA=$GITHUB_WORKSPACE/certs/moex_ca_bundle.pem" >> "$GITHUB_ENV"
           echo "SSL_CERT_FILE=$GITHUB_WORKSPACE/certs/moex_ca_bundle.pem" >> "$GITHUB_ENV"
           sudo cp certs/russian_trusted_root_ca_pem.crt /usr/local/share/ca-certificates/russian_trusted_root_ca.crt
@@ -67,8 +72,12 @@ jobs:
           python -u - <<'PY'
           import json, os, ssl, urllib.request, urllib.error
           from pathlib import Path
-          _ctx = (ssl.create_default_context(cafile=os.environ["MOEX_ISS_CA"])
-                  if os.environ.get("MOEX_ISS_CA") else None)
+          _ctx = None
+          try:
+              _ctx = (ssl.create_default_context(cafile=os.environ["MOEX_ISS_CA"])
+                      if os.environ.get("MOEX_ISS_CA") else None)
+          except Exception as e:
+              print("CA bundle failed, falling back to system trust store:", repr(e))
           base = "https://iss.moex.com/iss/"
           urls = {
               "engines": "engines.json",
@@ -136,7 +145,7 @@ jobs:
           from moex_ivs_collector import ISSClient, collect_futures_history
           client = ISSClient()
           dates = ["2024-09-30", "2024-12-30", "2025-02-14", "2025-04-15", "2025-06-02",
-                   "2025-06-24", "2025-06-26", "2025-06-27", "2025-07-15", "2025-10-01", "2026-10-01"]
+                   "2025-06-24", "2025-06-26", "2025-06-27", "2025-07-15", "2025-10-01", "2026-06-15", "2026-10-01"]
           for d in dates:
               try:
                   df = collect_futures_history(client, d, None, {})

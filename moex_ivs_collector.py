@@ -3175,8 +3175,11 @@ def main() -> None:
     ca_bundle = os.environ.get("MOEX_ISS_CA")
     if ca_bundle:
         import ssl
-        ctx = ssl.create_default_context(cafile=ca_bundle)
-        client_kwargs["ssl_context"] = ctx
+        try:
+            ctx = ssl.create_default_context(cafile=ca_bundle)
+            client_kwargs["ssl_context"] = ctx
+        except Exception as e:  # noqa: BLE001
+            log.warning("MOEX_ISS_CA=%s не загрузился (%s) — иду с системным trust store", ca_bundle, e)
     client = ISSClient(**client_kwargs)
     if args.diagnose_rvi:
         diagnose_rvi_path(client)
