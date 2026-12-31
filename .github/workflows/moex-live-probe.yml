@@ -161,6 +161,7 @@ jobs:
           PY
 
       - name: Summarize collected sample
+        if: always()
         run: |
           python -u - <<'PY'
           from pathlib import Path
@@ -185,6 +186,7 @@ jobs:
         continue-on-error: true
 
       - name: Build concise probe report
+        if: always()
         run: |
           python -u - <<'PY'
           import json
