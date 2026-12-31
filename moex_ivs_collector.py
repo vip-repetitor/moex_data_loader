@@ -241,13 +241,15 @@ OPTIONS_SCHEMA = [
     "settle_price", "settle_price_day", "wap_price", "trade_value", "central_strike",
     "underlying_type", "underlying_settle_price", "underlying_spot_ticker", "snapshot_time", "snapshot_basis",
     "snapshot_phase", "era", "is_halted", "is_liquid", "iv_mismatch_flag", "dte", "is_near_expiry",
+    "has_trades", "oi_zero", "is_far_wing", "source",
 ]
 FUTURES_SCHEMA = ["trade_date", "secid", "shortname", "best_bid", "best_ask", "last_price",
                   "settle_price", "settle_price_rub", "high_bid", "low_offer", "swap_rate",
                   "open", "high", "low", "close", "volume_today", "num_trades",
                   "open_positions", "expiration_date", "expiration_is_approx", "last_trade_date",
                   "is_quote_suspicious", "underlying_asset",
-                  "snapshot_time", "snapshot_basis", "snapshot_phase", "era", "dte", "is_near_expiry"]
+                  "snapshot_time", "snapshot_basis", "snapshot_phase", "era", "dte", "is_near_expiry",
+                  "is_liquid", "has_trades", "oi_zero"]
 
 # rates_implied — ОТДЕЛЬНАЯ таблица рыночных ожиданий из фьючерсов срочного рынка.
 # Она НЕ является историей ставок и не подменяет реализованные rates ЦБ:
@@ -897,8 +899,76 @@ def _enrich_options(out: pd.DataFrame, directory: pd.DataFrame, series_dir: pd.D
     return out.drop(columns=drop)
 
 
+# ---------------------------------------------------------------- жадный режим: raw-колонки и флаги состояния
+# Политика сбора: ВСЁ, что вернул ISS, пишется в одну таблицу; отбор по ликвидности — флаги
+# (is_liquid/has_trades/oi_zero/is_far_wing/is_near_expiry), решает потребитель, не сборщик.
+OPTIONS_HISTORY_CONSUMED = {"TRADEDATE", "SECID", "SHORTNAME", "SETTLEPRICE", "SETTLEMENTPRICE",
+                            "SETTLEMENT", "VOLUME", "VOLTODAY", "NUMTRADES", "TRADES", "OPENPOSITION",
+                            "OPENPOSITIONS", "OPENINTEREST", "CLOSE", "LASTPRICE", "LAST", "THEOR_PRICE",
+                            "THEORPRICE", "THEORYPRICE", "SETTLEPRICEDAY", "WAPRICE", "VALUE"}
+FUTURES_HISTORY_CONSUMED = {"TRADEDATE", "SECID", "SHORTNAME", "SETTLEPRICE", "SETTLEMENTPRICE",
+                            "SETTLEPRICE_RUB", "HIGHBID", "LOWOFFER", "SWAPRATE", "LASTTRADEDATE",
+                            "OPEN", "HIGH", "LOW", "CLOSE", "VOLUME", "VOLTODAY", "NUMTRADES",
+                            "OPENPOSITION", "OPENPOSITIONS", "OPENINTEREST"}
+OPTIONS_LIVE_CONSUMED = {"SECID", "SHORTNAME", "BID", "BESTBID", "OFFER", "BESTASK", "ASK", "LAST",
+                         "LASTPRICE", "TIME", "LASTTRADETIME", "UPDATETIME", "SETTLEPRICE_CLR",
+                         "SETTLEPRICE", "THEOR_PRICE", "THEORPRICE", "THEORYPRICE", "VOLATILITY",
+                         "VOLA", "IV", "DELTA", "GAMMA", "VEGA", "THETA", "NUMTRADES", "VOLTODAY",
+                         "VOLUME", "OPENPOSITION", "OPENPOSITIONS", "UNDERLYINGSETTLEPRICE",
+                         "CENTRALSTRIKE", "UNDERLYINGTYPE", "STRIKE", "LASTTRADEDATE", "EXPIREDATE",
+                         "EXPIRATIONDATE", "OPTIONTYPE", "ASSETCODE", "UNDERLYINGASSET"}
+FUTURES_LIVE_CONSUMED = {"SECID", "SHORTNAME", "BID", "BESTBID", "OFFER", "BESTASK", "ASK", "LAST",
+                         "LASTPRICE", "SETTLEPRICE_CLR", "SETTLEPRICE", "LASTSETTLEPRICE",
+                         "SETTLEPRICE_RUB", "HIGHBID", "LOWOFFER", "SWAPRATE", "LASTTRADEDATE",
+                         "OPEN", "HIGH", "LOW", "VOLTODAY", "VOLUME", "NUMTRADES", "OPENPOSITION",
+                         "OPENPOSITIONS", "LASTDELDATE", "EXPIREDATE", "ASSETCODE"}
+
+
+def _raw_series(s: pd.Series) -> pd.Series:
+    """Сырая колонка ISS как есть (жадный режим): числовая, если все непустые значения парсятся
+    в числа; иначе строки, пропуски — NaN. Никаких no_zero/подстановок дефолтов."""
+    if s.dtype != object:
+        return s
+    num = pd.to_numeric(s, errors="coerce")
+    if int(num.notna().sum()) >= int(s.notna().sum()):
+        return num
+    return s.where(s.notna(), float("nan"))
+
+
+def _attach_raw(out: pd.DataFrame, src: pd.DataFrame, consumed: set) -> pd.DataFrame:
+    """Все колонки ISS, не натянутые в схему, докладываются в партицию как есть (raw_extra_columns YAML)."""
+    if src is None or src.empty or len(src) != len(out):
+        return out
+    for col in src.columns:
+        if col in consumed or col in out.columns:
+            continue
+        out[col] = _raw_series(src[col]).to_numpy()
+    return out
+
+
+def _ensure_greedy_flags(df: pd.DataFrame) -> pd.DataFrame:
+    """Флаги состояния рынка (жадный режим). Строки не удаляются никогда — потребитель
+    фильтрует сам: has_trades (факт торгов), oi_zero (OI=0), is_far_wing (крылья по |delta|,
+    где дельта известна; |delta|<0.02 или >0.98). is_liquid/is_near_expiry — apply_liquidity_filters."""
+    if df is None or df.empty:
+        return df
+    vol = to_num(df["volume_today"]) if "volume_today" in df.columns else pd.Series(float("nan"), index=df.index)
+    nt = to_num(df["num_trades"]) if "num_trades" in df.columns else pd.Series(float("nan"), index=df.index)
+    df["has_trades"] = ((vol > 0) | (nt > 0)).fillna(False).astype(bool)
+    oi = to_num(df["open_positions"]) if "open_positions" in df.columns else pd.Series(float("nan"), index=df.index)
+    df["oi_zero"] = (oi == 0).fillna(False).astype(bool)
+    if "delta" in df.columns and to_num(df["delta"]).notna().any():
+        ad = to_num(df["delta"]).abs()
+        df["is_far_wing"] = ((ad < 0.02) | (ad > 0.98)).fillna(False).astype(bool)
+    elif "is_far_wing" not in df.columns:
+        df["is_far_wing"] = False
+    return df
+
+
 def _finalize_options(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.reindex(columns=OPTIONS_SCHEMA)
+    # жадный режим: колонки схемы — минимум и первыми; всё остальное (raw колонки ISS) сохраняем следом
+    extra = [c for c in df.columns if c not in OPTIONS_SCHEMA]
+    df = df.reindex(columns=OPTIONS_SCHEMA + extra)
     for c in NUMERIC_OPTIONS + ["num_trades", "volume_today", "open_positions", "dte"]:
         if c in df.columns:
             df[c] = to_num(df[c])
@@ -906,17 +976,20 @@ def _finalize_options(df: pd.DataFrame) -> pd.DataFrame:
         df["is_liquid"] = df["is_liquid"].fillna(False).astype(bool)
     else:
         df["is_liquid"] = False
-    return df
+    return _ensure_greedy_flags(df)
 
 
 def _finalize_futures(df: pd.DataFrame) -> pd.DataFrame:
     if "is_quote_suspicious" in df.columns:
         df["is_quote_suspicious"] = df["is_quote_suspicious"].fillna(False).astype(bool)
-    df = df.reindex(columns=FUTURES_SCHEMA)
+    extra = [c for c in df.columns if c not in FUTURES_SCHEMA]
+    df = df.reindex(columns=FUTURES_SCHEMA + extra)
     for c in NUMERIC_FUTURES + ["volume_today", "num_trades", "open_positions", "dte"]:
         if c in df.columns:
             df[c] = to_num(df[c])
-    return df
+    if "is_liquid" in df.columns:
+        df["is_liquid"] = df["is_liquid"].fillna(False).astype(bool)
+    return _ensure_greedy_flags(df)
 
 
 def apply_liquidity_filters(df: pd.DataFrame, config: dict) -> pd.DataFrame:
@@ -1024,10 +1097,14 @@ def collect_options_history(client: ISSClient, d: str, directory: pd.DataFrame,
     out["snapshot_basis"] = "eod_history_evening_clearing_settle"
     out["snapshot_phase"] = "evening_clearing"
     out["iv_mismatch_flag"] = False
+    _attach_raw(out, df, OPTIONS_HISTORY_CONSUMED)
+    out["source"] = "eod_history"
     out = _enrich_options(out, directory, series_dir, d, config)
     # приостановка: нет расчётной цены — ряд не торговался и не пересчитывался
     out["is_halted"] = out["settle_price"].isna()
-    return _finalize_options(out)
+    res = _finalize_options(out)
+    res.attrs["iss_rows"] = len(df)   # сырая полнота для run_report (expected vs collected)
+    return res
 
 
 def _futures_sanity(df: pd.DataFrame) -> pd.DataFrame:
@@ -1079,9 +1156,13 @@ def collect_options_symbol_history(client: ISSClient, secid: str, d0: str, d1: s
     out["snapshot_basis"] = "repair_per_symbol_evening_clearing_settle"
     out["snapshot_phase"] = "evening_clearing"
     out["iv_mismatch_flag"] = False
+    _attach_raw(out, df, OPTIONS_HISTORY_CONSUMED)
+    out["source"] = "repair_history"
     out = _enrich_options(out, directory, series_dir, d1, config)
     out["is_halted"] = out["settle_price"].isna()
-    return _finalize_options(out)
+    res = _finalize_options(out)
+    res.attrs["iss_rows"] = len(df)
+    return res
 
 
 def run_repair(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
@@ -1112,7 +1193,7 @@ def run_repair(client: ISSClient, args: argparse.Namespace, config: dict) -> Non
     options = apply_liquidity_filters(options, config)
     options = _finalize_options(options)
     for ds, g in options.groupby("trade_date"):
-        group_and_save(g, out_dir, "options_snapshot", str(ds), "underlying_asset", True, args.force)
+        group_and_save(g, out_dir, "options_snapshot", str(ds), "underlying_asset", args.force)
         log_coverage("options_snapshot(repair)", str(ds), g)
         _report_row(report, str(ds), "options_snapshot", g)
     _write_report(out_dir, report)
@@ -1176,7 +1257,10 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
     out["snapshot_basis"] = "eod_history_evening_clearing_settle"
     out["snapshot_phase"] = "evening_clearing"
     out["era"] = out["trade_date"].map(lambda t: era_of(str(t), config))
-    return _finalize_futures(_futures_sanity(out))
+    _attach_raw(out, df, FUTURES_HISTORY_CONSUMED)
+    res = _finalize_futures(_futures_sanity(out))
+    res.attrs["iss_rows"] = len(df)
+    return res
 
 
 def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFrame:
@@ -1470,6 +1554,7 @@ def _rates_implied_cfg(config: dict | None) -> dict:
     cfg.update(ri.get("selection") or {})
     cfg.update((config or {}).get("rates_implied") or {})   # верхний уровень конфига приоритетнее
     defaults = {"min_volume": 1, "min_open_interest": 1, "min_num_trades": 1,
+                # legacy-подсказки ПОТРЕБИТЕЛЮ (жадный режим: сборщик лимиты серий не применяет)
                 "max_contracts_keyrate": 2, "max_contracts_ruonia_average": 12,
                 "max_contracts_ruonia_index": 4, "ruonia_fwd_tolerance_pp": 2.0}
     return {**defaults, **cfg}
@@ -1554,15 +1639,13 @@ def collect_rates_implied(futures: pd.DataFrame, rates_row: pd.DataFrame | None 
                          "_prefix": prefix, "_row": r})
     if not raw_rows:
         return empty
-    # ближайшие серии по семействам: KK — две, RUON — помесячно (до 12), RF — ближайшие квартальные
-    limits = {"keyrate": int(cfg.get("max_contracts_keyrate") or 2),
-              "ruonia_average": int(cfg.get("max_contracts_ruonia_average") or 12),
-              "ruonia_index": int(cfg.get("max_contracts_ruonia_index") or 4)}
+    # ЖАДНЫЙ РЕЖИМ: все серии каждого семейства, без лимитов сборщика. max_contracts_* в конфиге —
+    # подсказка ПОТРЕБИТЕЛЮ (downstream-отбор), сборщик их не применяет.
     raw_rows.sort(key=lambda x: (RATE_FUTURE_ORDER[x["_family"]], x["_exp_d"] is None,
                                  x["_exp_d"] or date.max, x["_secid"].upper()))
     selected: list[dict] = []
     for fam in ("keyrate", "ruonia_average", "ruonia_index"):
-        fam_items = [x for x in raw_rows if x["_family"] == fam][:max(limits.get(fam, 0), 0)]
+        fam_items = [x for x in raw_rows if x["_family"] == fam]
         for rank, x in enumerate(fam_items):
             x["_series_rank"] = rank      # ранг внутри среза дня; идентификатор серии — только SECID
         selected += fam_items
@@ -1944,7 +2027,7 @@ def collect_calc_boards(client: ISSClient, asset: str, wanted_expirations: set[s
         filtered = [(c, e) for c, e in series_codes if not e or e in wanted_expirations]
         series_codes = filtered or series_codes
     frames = []
-    for code, _exp in series_codes[:20]:
+    for code, _exp in series_codes:   # жадный режим: все серии актива, без среза [:20]
         path = f"{OPTCALC_BASE}/assets/{asset}/optionseries/{code}/optionboard"
         try:
             payload = client.get_json(path, {"iss.meta": "off"}, raw=True)
@@ -1966,20 +2049,43 @@ def collect_calc_boards(client: ISSClient, asset: str, wanted_expirations: set[s
     return out
 
 
+def _add_missing_live_rows(out: pd.DataFrame, asset: str, secids: set[str]) -> pd.DataFrame:
+    """Жадный live-мерж: SECID, пришедшие только из statistics/option-calc, добавляются строками
+    в срез (остальные поля — как у базовой доски; отсутствующее — NaN; разбор кода — enrich позже)."""
+    if not secids:
+        return out
+    new = pd.DataFrame({"secid": sorted(secids)}).reindex(columns=out.columns)
+    new["secid"] = sorted(secids)
+    if "underlying_asset" in out.columns:
+        new["underlying_asset"] = str(asset)
+    for c in ("trade_date", "snapshot_time", "snapshot_basis", "snapshot_phase", "era"):
+        if c in out.columns and len(out):
+            new[c] = out[c].iloc[0]
+    log.info("live-мерж %s: добавлено строк только из досок: %d", asset, len(new))
+    return pd.concat([out, new], ignore_index=True)
+
+
 def _merge_live_boards(client: ISSClient, out: pd.DataFrame, assetcodes: list[str] | None) -> pd.DataFrame:
-    """Live-мерж досок (верификация п.5): marketdata даёт BID/OFFER/LAST/объём,
+    """Live-мерж досок (верификация п.5, жадный режим): marketdata даёт BID/OFFER/LAST/объём,
     statistics optionboard — OI ближайших серий, option-calc — греки/IV/теорцену любой серии.
-    Доски без OI/грек дополняют только пустые ячейки базовой доски."""
+    Серии — ВСЕ, которые отдаёт хотя бы один источник: SECID, отсутствующие в базовой доске,
+    добавляются строками; каждая строка получает source (statistics / option-calc / merged /
+    marketdata). Доски без OI/грек дополняют только пустые ячейки."""
     if out.empty or "secid" not in out.columns:
         return out
     out = out.copy()
+    if "source" not in out.columns:
+        out["source"] = pd.Series([None] * len(out), index=out.index, dtype=object)
     assets = assetcodes or sorted({str(a) for a in out.get("underlying_asset", pd.Series(dtype=str)).dropna().unique()})
     for asset in assets:
         if not asset or asset == "nan":
             continue
-        # --- OI из statistics-доски
+        # --- OI из statistics-доски; SECID только из statistics добавляем строками (жадный режим)
         stats = collect_statistics_optionboard(client, asset)
+        stats_ids: set[str] = set()
         if not stats.empty and "SECID" in stats.columns:
+            stats_ids = {str(x).upper() for x in stats["SECID"].dropna().unique()}
+            out = _add_missing_live_rows(out, asset, stats_ids - {str(x).upper() for x in out["secid"].dropna().unique()})
             oi_col = pick(stats, "OPENPOSITION", "OPEN_POSITION", "OPENPOSITIONS")
             vol_col = pick(stats, "VOLTODAY", "VOLUME")
             smap = stats.drop_duplicates("SECID").set_index(stats["SECID"].astype(str).str.upper())
@@ -1991,31 +2097,40 @@ def _merge_live_boards(client: ISSClient, out: pd.DataFrame, assetcodes: list[st
                 addv = out["secid"].astype(str).str.upper().map(to_num(smap[vol_col])).rename("_vol_stats")
                 m = out["volume_today"].isna() & addv.notna()
                 out.loc[m, "volume_today"] = addv[m]
-        # --- греки/IV/теорцена из option-calc
-        exps = set(out.loc[out["underlying_asset"].astype(str) == str(asset), "expiration_date"].astype(str).str[:10]) \
-            if "expiration_date" in out.columns else set()
-        calc = collect_calc_boards(client, asset, exps)
-        if calc.empty or "SECID" not in calc.columns:
-            continue
-        cmap = calc.drop_duplicates("SECID").set_index(calc["SECID"].astype(str).str.upper())
-        key = out["secid"].astype(str).str.upper()
-        for ours, theirs in [("delta", "DELTA"), ("gamma", "GAMMA"), ("vega", "VEGA"), ("theta", "THETA")]:
-            if theirs in cmap.columns and ours in out.columns:
-                vals = to_num(key.map(cmap[theirs])) if theirs in cmap else pd.Series(float("nan"), index=out.index)
-                m = out[ours].isna() & vals.notna()
-                out.loc[m, ours] = vals[m]
-        if "THEORPRICE" in cmap.columns and "theor_price" in out.columns:
-            vals = to_num(key.map(cmap["THEORPRICE"]))
-            m = out["theor_price"].isna() & vals.notna()
-            out.loc[m, "theor_price"] = vals[m]
-        if "VOLATILITY" in cmap.columns and "iv_exchange" in out.columns:
-            vals = to_num(key.map(cmap["VOLATILITY"])) / 100.0     # в API — проценты
-            m = out["iv_exchange"].isna() & vals.notna()
-            out.loc[m, "iv_exchange"] = vals[m]
-        if "STRIKE" in cmap.columns and "strike" in out.columns:
-            vals = to_num(key.map(cmap["STRIKE"]))
-            m = out["strike"].isna() & vals.notna()
-            out.loc[m, "strike"] = vals[m]
+        # --- греки/IV/теорцена из option-calc по ВСЕМ сериям актива (жадный режим;
+        # раньше — только экспирации базовой доски); SECID только из option-calc добавляем строками
+        calc = collect_calc_boards(client, asset, set())
+        calc_ids: set[str] = set()
+        if not calc.empty and "SECID" in calc.columns:
+            calc_ids = {str(x).upper() for x in calc["SECID"].dropna().unique()}
+            out = _add_missing_live_rows(out, asset, calc_ids - {str(x).upper() for x in out["secid"].dropna().unique()})
+            cmap = calc.drop_duplicates("SECID").set_index(calc["SECID"].astype(str).str.upper())
+            key = out["secid"].astype(str).str.upper()
+            for ours, theirs in [("delta", "DELTA"), ("gamma", "GAMMA"), ("vega", "VEGA"), ("theta", "THETA")]:
+                if theirs in cmap.columns and ours in out.columns:
+                    vals = to_num(key.map(cmap[theirs])) if theirs in cmap else pd.Series(float("nan"), index=out.index)
+                    m = out[ours].isna() & vals.notna()
+                    out.loc[m, ours] = vals[m]
+            if "THEORPRICE" in cmap.columns and "theor_price" in out.columns:
+                vals = to_num(key.map(cmap["THEORPRICE"]))
+                m = out["theor_price"].isna() & vals.notna()
+                out.loc[m, "theor_price"] = vals[m]
+            if "VOLATILITY" in cmap.columns and "iv_exchange" in out.columns:
+                vals = to_num(key.map(cmap["VOLATILITY"])) / 100.0     # в API — проценты
+                m = out["iv_exchange"].isna() & vals.notna()
+                out.loc[m, "iv_exchange"] = vals[m]
+            if "STRIKE" in cmap.columns and "strike" in out.columns:
+                vals = to_num(key.map(cmap["STRIKE"]))
+                m = out["strike"].isna() & vals.notna()
+                out.loc[m, "strike"] = vals[m]
+        # --- source по наличию SECID в досках (жадный режим)
+        if stats_ids or calc_ids:
+            mine = out["underlying_asset"].astype(str) == str(asset)
+            kk = out["secid"].astype(str).str.upper()
+            def _src_for(k: str) -> str:
+                s_, c_ = k in stats_ids, k in calc_ids
+                return "merged" if s_ and c_ else "statistics" if s_ else "option-calc" if c_ else "marketdata"
+            out.loc[mine, "source"] = [_src_for(k) for k in kk[mine]]
     return out
 
 
@@ -2079,9 +2194,12 @@ def collect_options_live(client: ISSClient, config: dict, directory: pd.DataFram
     out["snapshot_basis"] = "live_board_delayed15min"
     out["snapshot_phase"] = snapshot_phase(now)
     out["iv_mismatch_flag"] = False
+    _attach_raw(out, df, OPTIONS_LIVE_CONSUMED)
     # мерж досок: OI — statistics optionboard, греки/IV/теорцена — option-calc (п.5 верификации)
     if not getattr(client, "_no_board_merge", False):
         out = _merge_live_boards(client, out, assetcodes)
+    if "source" not in out.columns or out["source"].isna().all():
+        out["source"] = "marketdata"
     log.info("options live: строк %d, с дельтой %d, с биржевой IV %d",
              len(out), int(out["delta"].notna().sum()) if "delta" in out else 0,
              int(out["iv_exchange"].notna().sum()) if "iv_exchange" in out else 0)
@@ -2132,7 +2250,10 @@ def collect_futures_live(client: ISSClient, config: dict, assetcodes: list[str] 
     out["snapshot_basis"] = "live_board_delayed15min"
     out["snapshot_phase"] = snapshot_phase(now)
     out["era"] = out["trade_date"].map(lambda t: era_of(str(t), config))
-    return _finalize_futures(_futures_sanity(out))
+    _attach_raw(out, df, FUTURES_LIVE_CONSUMED)
+    res = _finalize_futures(_futures_sanity(out))
+    res.attrs["iss_rows"] = len(df)
+    return res
 
 
 # ---------------------------------------------------------------- модуль пересчёта IV (Black-76 / Black-Scholes)
@@ -2486,20 +2607,12 @@ def save_partition(df: pd.DataFrame, out_dir: Path, table: str, d: str,
 
 
 def group_and_save(df: pd.DataFrame, out_dir: Path, table: str, d: str,
-                   asset_col: str | None = None, liquid_only: bool = False,
-                   force: bool = True) -> int:
-    """Сохраняет срез; при asset_col — по активам, плюс отдельный срез is_liquid."""
+                   asset_col: str | None = None, force: bool = True) -> int:
+    """Сохраняет срез; при asset_col — по активам. ЖАДНЫЙ РЕЖИМ: одна полная таблица,
+    никаких *_liquid дублей — отбор по ликвидности делает потребитель флагами."""
     n = 0
     if df is None or df.empty:
         return 0
-    if liquid_only and "is_liquid" in df.columns:
-        liq = df[df["is_liquid"].fillna(False)]
-        if asset_col and not liq.empty:
-            for asset, g in liq.groupby(asset_col):
-                if save_partition(g, out_dir, f"{table}_liquid", d, str(asset), force) is not None:
-                    n += 1
-        elif save_partition(liq, out_dir, f"{table}_liquid", d, None, force) is not None:
-            n += 1
     if asset_col:
         for asset, g in df.groupby(asset_col, dropna=False):
             if save_partition(g, out_dir, table, d, str(asset), force) is not None:
@@ -2557,10 +2670,12 @@ def _load_directories(client: ISSClient, config: dict, assets_filter: list[str] 
 
 
 # ---------------------------------------------------------------- прогоны
-def _report_row(report: list[dict], d: str, table: str, df: pd.DataFrame | None, reason: str = "") -> None:
+def _report_row(report: list[dict], d: str, table: str, df: pd.DataFrame | None, reason: str = "",
+                expected: int | None = None) -> None:
     n = 0 if df is None else len(df)
     liq = int(df["is_liquid"].fillna(False).sum()) if df is not None and not df.empty and "is_liquid" in df.columns else 0
-    report.append({"trade_date": d, "table": table, "rows": n, "liquid_rows": liq,
+    report.append({"trade_date": d, "table": table, "rows": n,
+                   "expected_rows": int(expected) if expected else None, "liquid_rows": liq,
                    "status": "ok" if n else "skipped", "reason": reason})
 
 
@@ -2570,6 +2685,7 @@ def _collect_history_frames(client, ds, args, tables, config, opt_dir, fut_dir, 
     options = pd.DataFrame(columns=OPTIONS_SCHEMA)
     assetcodes = [a.strip() for a in (args.assets or "").split(",") if a.strip()] or [None]
     iv_on = "iv" in tables or not getattr(args, "no_iv", False)
+    exp_fut = exp_opt = 0
     fut_asset_codes = list(assetcodes)
     if "rates_implied" in tables and None not in fut_asset_codes:
         fut_asset_codes.append(None)   # KK/RR/RF нужны целиком, без фильтра --assets по Si/RI/...
@@ -2581,11 +2697,14 @@ def _collect_history_frames(client, ds, args, tables, config, opt_dir, fut_dir, 
             except Exception as e:  # noqa: BLE001
                 log.warning("futures %s asset=%s: %s", ds, ac, e)
                 _report_row(report, ds, "futures_snapshot", None, f"asset={ac}: {e}")
+        exp_fut = sum(int(f.attrs.get("iss_rows", len(f))) for f in frames)
         if frames:
             futures = pd.concat(frames, ignore_index=True)
             if len(fut_asset_codes) > 1 and {"trade_date", "secid"} <= set(futures.columns):
                 futures = futures.drop_duplicates(subset=["trade_date", "secid"], keep="first")
         futures = _finalize_futures(apply_liquidity_filters(futures, config))
+        if exp_fut:
+            log.info("%s futures: ISS строк %d, в срезе %d (жадный режим: без отбора)", ds, exp_fut, len(futures))
     if "options" in tables or iv_on:
         frames = []
         for ac in assetcodes:
@@ -2594,19 +2713,22 @@ def _collect_history_frames(client, ds, args, tables, config, opt_dir, fut_dir, 
             except Exception as e:  # noqa: BLE001
                 log.warning("options %s asset=%s: %s", ds, ac, e)
                 _report_row(report, ds, "options_snapshot", None, f"asset={ac}: {e}")
+        exp_opt = sum(int(f.attrs.get("iss_rows", len(f))) for f in frames)
         if frames:
             options = pd.concat(frames, ignore_index=True)
         options = apply_liquidity_filters(options, config)
+        if exp_opt:
+            log.info("%s options: ISS строк %d, в срезе %d (жадный режим: без отбора)", ds, exp_opt, len(options))
         options = map_option_to_future(options, futures)
         options = _finalize_options(options)
-    return futures, options, iv_on
+    return futures, options, iv_on, {"futures_snapshot": exp_fut, "options_snapshot": exp_opt}
 
 
 def _save_iv(iv: pd.DataFrame, out_dir: Path, ds: str, args) -> None:
     """iv_snapshot по активам + маски валидности; флаг карантина — обратно в options_snapshot."""
     if iv is None or iv.empty:
         return
-    group_and_save(iv, out_dir, "iv_snapshot", ds, "underlying_asset", False, args.force)
+    group_and_save(iv, out_dir, "iv_snapshot", ds, "underlying_asset", args.force)
     for asset, g in iv.groupby(iv["underlying_asset"].fillna("(нет)")):
         mask = build_validity_mask(g)
         if not mask.empty:
@@ -2620,6 +2742,10 @@ def _apply_mismatch_to_options(options: pd.DataFrame, iv: pd.DataFrame) -> pd.Da
     flag = iv.drop_duplicates("secid").set_index("secid")["iv_mismatch_flag"]
     options = options.copy()
     options["iv_mismatch_flag"] = options["secid"].map(flag).fillna(False).astype(bool)
+    if "delta" in iv.columns:
+        dmap = iv.drop_duplicates("secid").set_index("secid")["delta"]
+        options["delta"] = options["secid"].map(dmap)
+        options = _ensure_greedy_flags(options)   # is_far_wing по свежей дельте
     return options
 
 
@@ -2642,7 +2768,7 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     while d <= d1:
         ds = d.isoformat()
         log.info("=== %s ===", ds)
-        futures, options, iv_on = _collect_history_frames(
+        futures, options, iv_on, expected = _collect_history_frames(
             client, ds, args, tables, config, opt_dir, fut_dir, series_dir, report)
         spot = pd.DataFrame()
         if "spot" in tables or iv_on:
@@ -2671,15 +2797,17 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
             iv = compute_iv_snapshot(options, futures, spot, rates_row, config)
             options = _apply_mismatch_to_options(options, iv)
         if "futures" in tables:
-            group_and_save(futures, out_dir, "futures_snapshot", ds, "underlying_asset", True, args.force)
+            group_and_save(futures, out_dir, "futures_snapshot", ds, "underlying_asset", args.force)
             log_coverage("futures_snapshot", ds, futures)
             _report_row(report, ds, "futures_snapshot", futures,
-                        "" if not futures.empty else "история пуста (нет торгов/выходной)")
+                        "" if not futures.empty else "история пуста (нет торгов/выходной)",
+                        expected=expected.get("futures_snapshot"))
         if "options" in tables:
-            group_and_save(options, out_dir, "options_snapshot", ds, "underlying_asset", True, args.force)
+            group_and_save(options, out_dir, "options_snapshot", ds, "underlying_asset", args.force)
             log_coverage("options_snapshot", ds, options)
             _report_row(report, ds, "options_snapshot", options,
-                        "" if not options.empty else "история пуста (нет торгов/выходной)")
+                        "" if not options.empty else "история пуста (нет торгов/выходной)",
+                        expected=expected.get("options_snapshot"))
         if iv_on:
             _save_iv(iv, out_dir, ds, args)
             _report_row(report, ds, "iv_snapshot", iv,
@@ -2721,7 +2849,7 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
         log_coverage("rates_implied", ds, rates_implied)
         _report_row(report, ds, "rates_implied", rates_implied)
     if "futures" in args.tables:
-        group_and_save(fut, out_dir, "futures_snapshot", ds, "underlying_asset", True, args.force)
+        group_and_save(fut, out_dir, "futures_snapshot", ds, "underlying_asset", args.force)
         log_coverage("futures_snapshot", ds, fut)
         _report_row(report, ds, "futures_snapshot", fut)
     if "options" in args.tables or iv_on:
@@ -2732,7 +2860,7 @@ def run_live(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
         iv = compute_iv_snapshot(opts, fut, spot, rates_row, config) if iv_on else pd.DataFrame()
         opts = _apply_mismatch_to_options(opts, iv)
         if "options" in args.tables:
-            group_and_save(opts, out_dir, "options_snapshot", ds, "underlying_asset", True, args.force)
+            group_and_save(opts, out_dir, "options_snapshot", ds, "underlying_asset", args.force)
             log_coverage("options_snapshot", ds, opts)
             _report_row(report, ds, "options_snapshot", opts)
         if iv_on:
@@ -2756,7 +2884,7 @@ def _write_report(out_dir: Path, report: list[dict]) -> None:
     if not report:
         return
     out_dir.mkdir(parents=True, exist_ok=True)
-    frame = pd.DataFrame(report, columns=["trade_date", "table", "rows", "liquid_rows", "status", "reason"])
+    frame = pd.DataFrame(report, columns=["trade_date", "table", "rows", "expected_rows", "liquid_rows", "status", "reason"])
     path = out_dir / "run_report.csv"
     frame.to_csv(path, index=False, encoding="utf-8")
     skipped = frame[frame["status"] == "skipped"]
@@ -2834,6 +2962,10 @@ def selftest() -> None:
                        "trade_date": ["2026-03-01", "2026-03-01"]})
     fl = apply_liquidity_filters(df, {})
     assert list(fl["is_liquid"]) == [True, False] and "is_near_expiry" in fl.columns
+    _gf = _ensure_greedy_flags(pd.DataFrame({"volume_today": [0.0, 5.0], "num_trades": [0.0, 0.0],
+                                              "open_positions": [0.0, 10.0], "delta": [0.01, 0.5]}))
+    assert list(_gf["has_trades"]) == [False, True] and list(_gf["oi_zero"]) == [True, False], _gf
+    assert list(_gf["is_far_wing"]) == [True, False], _gf      # |delta|=0.01 — далеко от денег
 
     # --- Black-76: IV из цены и обратная цена, греки, отказ при цене ниже внутренней
     for is_call in (True, False):
@@ -2933,7 +3065,7 @@ def selftest() -> None:
     _fut_day = pd.DataFrame([
         _rate_fut("KKV6", 13.9, "2026-10-23"),                                  # ближайшее заседание
         _rate_fut("KKZ6", 13.5, "2026-12-18", vol=0, ntr=0),                   # второе, но без сделок -> неликвид
-        _rate_fut("KKG7", 14.2, "2027-02-12"),                                 # третье — за лимитом двух ближайших
+        _rate_fut("KKG7", 14.2, "2027-02-12"),                                 # третье — раньше за лимитом; жадный режим: собираем все
         _rate_fut("RRX6", 86.0, "2026-11-30", vol=5, oi=50, ntr=1),            # средняя RUONIA: 100-86=14
         _rate_fut("RFZ6", 4.6308, "2026-12-01", vol=5, oi=100, ntr=1),         # индекс RUONIA
         _rate_fut("RFH7", 4.79, "2027-03-01", vol=5, oi=100, ntr=1),           # следующая квартальная RF
@@ -2946,7 +3078,7 @@ def selftest() -> None:
         {"calendar_reference": {"cbr_meeting_dates": ["2026-10-23", "2026-12-18", "2027-02-12"]}},
         previous_settle={"RFZ6": 4.6200, "RFH7": 4.7800, "KKV6": 13.85, "RRX6": 86.4})
     _kk = _ri[_ri["instrument_type"] == "keyrate_futures"].reset_index(drop=True)
-    assert list(_kk["secid"]) == ["KKV6", "KKZ6"], _kk          # только два ближайших KK
+    assert list(_kk["secid"]) == ["KKV6", "KKZ6", "KKG7"], _kk   # ЖАДНЫЙ РЕЖИМ: все серии KK, без лимита двух ближайших
     assert abs(_kk.loc[0, "implied_rate"] - 13.9) < 1e-9 and abs(_kk.loc[0, "spread_implied_vs_current"] + 0.1) < 1e-9, _kk.loc[0]
     assert _kk.loc[0, "target_meeting_date"] == "2026-10-23" and _kk.loc[0, "dte_to_meeting"] == 22, _kk.loc[0]
     assert _kk.loc[0, "is_liquid"] and not _kk.loc[1, "is_liquid"], _kk      # объём/OI: KKZ6 без сделок
@@ -3027,11 +3159,13 @@ def selftest() -> None:
                                       "delta": 0.5, "gamma": 0.001, "vega": 120.0, "theta": -3.0,
                                       "theorprice": 102.0, "volatility": 20.0, "numtrades": 3}],
                             "put": [{"secid": "Si80000BR5", "strike": 80000.0, "delta": -0.5,
-                                      "theorprice": 98.0, "volatility": 20.5}]}
+                                      "theorprice": 98.0, "volatility": 20.5},
+                                     {"secid": "Si75000BR5", "strike": 75000.0, "delta": -0.9,
+                                      "volatility": 25.0}]}
                 return {}
             if p.endswith("/optionboard"):   # statistics-доска: только OI ближайших серий
                 return {"optionboard": {"columns": ["SECID", "OPENPOSITION"],
-                                         "data": [["Si80000BF5", 777], ["Si80000BR5", 555]]}}
+                                         "data": [["Si80000BF5", 777], ["Si80000BR5", 555], ["Si75000BF5", 444]]}}
             if p == OPTIONS_BOARD_PATH:      # справочник опционов; с marketdata — live-доска
                 cols = ["SECID", "SHORTNAME", "OPTIONTYPE", "STRIKE", "LASTTRADEDATE", "ASSETCODE",
                         "UNDERLYINGASSET", "UNDERLYINGSETTLEPRICE", "SETTLEPRICE_CLR",
@@ -3118,8 +3252,12 @@ def selftest() -> None:
         assert abs(float(ri_day.loc[ri_day["secid"] == "RRF6", "implied_rate"].iloc[0]) - 8.0) < 1e-9, ri_day
         assert not bool(ri_day.loc[ri_day["secid"] == "RRF6", "is_liquid"].iloc[0]), ri_day
         assert abs(float(ri_day.loc[ri_day["secid"] == "RFZ6", "index_change"].iloc[0])) < 1e-9, ri_day
-        liq_files = list(root.glob("options_snapshot_liquid/date=2025-06-02/*/*.parquet"))
-        assert liq_files and len(pd.concat([pd.read_parquet(p) for p in liq_files])) < len(opts_day)  # покрытие после фильтров < до
+        # ЖАДНЫЙ РЕЖИМ: *_liquid дублей нет; неликвидные страйки в партиции с флагами; raw-колонки ISS на месте
+        assert not list(root.glob("*_liquid/**/*.parquet")), sorted(str(p) for p in root.rglob("*_liquid*"))
+        assert "BOARDID" in opts_day.columns and "OPENPOSITIONVALUE" in opts_day.columns and "QTY" in opts_day.columns, opts_day.columns
+        _nonliq = opts_day[opts_day["strike"] == 75000]
+        assert len(_nonliq) == 2 and not _nonliq["has_trades"].any() and not _nonliq["is_liquid"].any(), _nonliq
+        assert opts_day["source"].eq("eod_history").all(), opts_day["source"].unique()
 
 
     # --- repair per-symbol: две даты одним символом
@@ -3135,6 +3273,11 @@ def selftest() -> None:
     assert bf["best_bid"] == 100.0 and bf["best_ask"] == 104.0 and bf["open_positions"] == 777, bf
     assert bf["delta"] == 0.5 and abs(bf["iv_exchange"] - 0.20) < 1e-9 and bf["theor_price"] == 102.0, bf
     assert bf["central_strike"] == 80000.0 and bf["underlying_type"] == "F", bf
+    assert bf["source"] == "merged", bf        # есть и в statistics, и в option-calc
+    _st = live[live["secid"] == "Si75000BF5"]
+    assert len(_st) == 1 and _st.iloc[0]["source"] == "statistics" and _st.iloc[0]["open_positions"] == 444, _st
+    _oc = live[live["secid"] == "Si75000BR5"]
+    assert len(_oc) == 1 and _oc.iloc[0]["source"] == "option-calc" and _oc.iloc[0]["delta"] == -0.9, _oc
 
 
     # --- эпоха новой методики RVI и колонка methodology (п.6)
