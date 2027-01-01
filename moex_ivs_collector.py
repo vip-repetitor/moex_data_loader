@@ -203,12 +203,23 @@ DEFAULT_POLICY = ("margined_futures", "american")
 
 # Условия (conditioning) — базовые активы. Пути: [П] для IMOEX (рабочий код из публикаций без
 # доски), остальные — [К] стандартный паттерн с доской. Переопределяется YAML (spot_sources).
-SPOT_SOURCES = [
+SPOT_SOURCES: list[dict[str, Any]] = [
     {"ticker": "IMOEX",   "path": "history/engines/stock/markets/index/securities/IMOEX"},
     {"ticker": "RTSI",    "path": "history/engines/stock/markets/index/boards/RTSI/securities/RTSI"},
-    {"ticker": "USDRUBF", "path": "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF"},
-    {"ticker": "EURRUBF", "path": "history/engines/forex/markets/currencies/boards/CETS/securities/EURRUBF"},
-    {"ticker": "CNYRUBF", "path": "history/engines/forex/markets/currencies/boards/CETS/securities/CNYRUBF"},
+    # Валюты: CETS?date= в run#14 отдал HTML вместо JSON — кандидаты: from/till на той же доске,
+    # затем selt-доска currency engine. Порядок = приоритет; ретраи кандидатов дешёвые (см. collect_spot_history).
+    {"ticker": "USDRUBF", "paths": [
+        "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF?from={d}&till={d}",
+        "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF?date={d}",
+        "history/engines/currency/markets/selt/securities/USDRUBF?date={d}"]},
+    {"ticker": "EURRUBF", "paths": [
+        "history/engines/forex/markets/currencies/boards/CETS/securities/EURRUBF?from={d}&till={d}",
+        "history/engines/forex/markets/currencies/boards/CETS/securities/EURRUBF?date={d}",
+        "history/engines/currency/markets/selt/securities/EURRUBF?date={d}"]},
+    {"ticker": "CNYRUBF", "paths": [
+        "history/engines/forex/markets/currencies/boards/CETS/securities/CNYRUBF?from={d}&till={d}",
+        "history/engines/forex/markets/currencies/boards/CETS/securities/CNYRUBF?date={d}",
+        "history/engines/currency/markets/selt/securities/CNYRUBF?date={d}"]},
 ]
 
 # Фильтры ликвидности из data_quality.filters (YAML-схема).
@@ -504,7 +515,7 @@ class ISSClient:
         raise RuntimeError(f"ISS недоступен после {retries} попыток: {url} ({last_err})")
 
     def get_paginated(self, path: str, params: dict | None = None,
-                      prefer: list[str] | None = None) -> dict[str, dict[str, Any]]:
+                      prefer: list[str] | None = None, retries: int | None = None) -> dict[str, dict[str, Any]]:
         """Исторические эндпоинты отдают максимум 100 строк на страницу; склеиваем по cursor.
 
         Возвращает {имя_блока: {"columns": [...], "data": [[...], ...]}} (как в ответе ISS).
@@ -519,7 +530,7 @@ class ISSClient:
         prev_first: list | None = None
         while True:
             params["start"] = start
-            js = self.get_json(path, params)
+            js = self.get_json(path, params, retries=retries)
             pages += 1
             if pages > 5000:
                 log.warning("%s: лимит страниц пагинации, стоп на start=%d", path, start)
@@ -1452,13 +1463,23 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
 
 def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFrame:
     """underlying_spot: OHLC базовых активов (пути из YAML spot_sources или SPOT_SOURCES)."""
-    sources = (config.get("spot_sources") or SPOT_SOURCES) if config else SPOT_SOURCES
+    sources: list[dict[str, Any]] = (config.get("spot_sources") or SPOT_SOURCES) if config else SPOT_SOURCES
     frames = []
     for src in sources:
-        try:
-            js = client.get_paginated(src["path"], {"date": d}, prefer=["history"])
-        except Exception as e:  # noqa: BLE001
-            log.warning("spot %s: %s", src["ticker"], e)
+        js = None
+        tpl_list = src.get("paths") or ([src["path"]] if src.get("path") else [])
+        for ci, tpl in enumerate(tpl_list):
+            path_part, _, qs = tpl.partition("?")
+            params = {"from": d, "till": d} if "from=" in qs else {"date": d}
+            try:
+                js = client.get_paginated(path_part, params, prefer=["history"],
+                                          retries=2 if ci == 0 else 1)
+                break
+            except Exception as e:  # noqa: BLE001 — кандидат мёртв, пробуем следующий
+                log.info("spot %s кандидат %s недоступен (%s)", src["ticker"], path_part, e)
+                js = None
+        if js is None:
+            log.warning("spot %s: ни один путь-кандидат не ответил", src["ticker"])
             continue
         df = block_to_df(js, prefer=["history"])
         if df.empty:
@@ -3557,7 +3578,7 @@ def selftest() -> None:
                 return {"history": {"columns": ["TRADEDATE", "CLOSE"], "data": [[d, 25.5]]}}
             return {}
 
-        def get_paginated(self, path, params=None, prefer=None):
+        def get_paginated(self, path, params=None, prefer=None, retries=None):  # type: ignore[override]
             """Фейковая пагинация: history-блоки опционов/фьючерсов в реальных колонках ISS по параметру date."""
             p = path.strip("/")
             params = params or {}

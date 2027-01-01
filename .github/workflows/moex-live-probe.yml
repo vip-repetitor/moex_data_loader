@@ -92,6 +92,9 @@ jobs:
             "rvi_description": "securities/RVI.json?iss.meta=off&iss.only=description",
               "index_boards": "engines/stock/markets/index/boards.json?iss.meta=off",
               "probe_limit500": "history/engines/futures/markets/forts/securities.json?date=2025-06-02&limit=500&start=0",
+              "spot_fx_fromtill": "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF.json?from=2025-06-02&till=2025-06-02",
+              "spot_fx_selt": "history/engines/currency/markets/selt/securities/USDRUBF.json?date=2025-06-02",
+              "spot_fx_live": "engines/forex/markets/currencies/boards/CETS/securities/USDRUBF.json",
           }
           outdir = Path("probe"); outdir.mkdir(exist_ok=True)
           for name, rel in urls.items():
@@ -264,10 +267,10 @@ jobs:
               lines.append("```")
           lines.append("### Sample partitions")
           root = Path("data/raw")
-          def show(pattern, cols, n=40):
+          def show(pattern, cols, n=40, max_files=20):
               files = sorted(root.glob(pattern))
               lines.append(f"#### {pattern}: {len(files)} files")
-              for f in files[:20]:
+              for f in files[:max_files]:
                   try:
                       df = pd.read_parquet(f)
                   except Exception as e:
@@ -278,17 +281,18 @@ jobs:
                       lines.append("```")
                       lines.append(df[cc].head(n).to_string(index=False))
                       lines.append("```")
-          show("iv_snapshot/date=*/*/*.parquet",
-               ["secid", "underlying_asset", "iv_own", "iv_exchange", "iv_diff", "iv_mismatch_flag", "is_liquid"])
           show("rates_implied/date=*/*.parquet",
                ["secid", "instrument_type", "underlying_asset", "settle_price", "volume_today", "open_positions",
                 "implied_rate", "implied_ruonia_fwd_pct", "ruonia_fwd_crosscheck_flag", "spread_implied_vs_current",
-                "days_to_expiration", "dte_to_meeting", "is_liquid", "index_change", "expiration_date", "history_epoch"])
+                "days_to_expiration", "dte_to_meeting", "is_liquid", "index_change", "expiration_date", "history_epoch"], n=12)
+          show("options_snapshot/date=*/*/*.parquet",
+               ["secid", "underlying_asset", "callput", "strike", "settle_price", "settle_price_day", "volume_today", "open_positions",
+                "num_trades", "has_trades", "oi_zero", "is_liquid", "is_far_wing", "is_near_expiry", "source", "expiration_date"], n=8)
           show("futures_snapshot/date=*/*/*.parquet",
                ["secid", "shortname", "underlying_asset", "settle_price", "volume_today", "open_positions",
-                "num_trades", "expiration_date", "last_trade_date"], n=15)
-          show("options_snapshot/date=*/*/*.parquet",
-               ["secid", "underlying_asset", "callput", "strike", "settle_price", "volume_today", "open_positions", "expiration_date"], n=8)
+                "num_trades", "expiration_date", "last_trade_date"], n=6, max_files=3)
+          show("iv_snapshot/date=*/*/*.parquet",
+               ["secid", "underlying_asset", "iv_own", "iv_exchange", "iv_mismatch_flag", "is_liquid", "cell_valid"], n=10, max_files=2)
           report = chr(10).join(lines)
           if len(report) > 60000:
               report = report[:60000] + chr(10) + "...[truncated in comment; full logs in artifact]"
