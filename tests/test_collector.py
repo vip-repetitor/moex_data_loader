@@ -254,3 +254,26 @@ def test_spot_history_filters_tradedate_and_falls_through():
     assert row["close"] == 82.5 and row["volume"] == 200
     assert stub.calls[0][1] == {"from": "2025-06-02", "till": "2025-06-02"}
     assert stub.calls[1][1] == {"date": "2025-06-02"}
+
+
+class _DirStub:
+    """Фейковый клиент справочников: get_json всегда падает заданным исключением."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    def get_json(self, path, params=None, retries=None):
+        raise self.exc
+
+
+def test_directory_loaders_propagate_blocked_error():
+    import pytest
+
+    import moex_ivs_collector as mc
+    blocked = mc.ISSBlockedError("троттлинг: тест")
+    with pytest.raises(mc.ISSBlockedError):
+        mc.load_board_directory(_DirStub(blocked), "engines/futures/markets/forts/boards")
+    with pytest.raises(mc.ISSBlockedError):
+        mc.load_series_directory(_DirStub(blocked), ["Si"])
+    # Обычная сетевая ошибка по-прежнему деградирует в пустой справочник (не падаем).
+    assert mc.load_board_directory(_DirStub(RuntimeError("boom")), "x").empty

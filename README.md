@@ -142,7 +142,7 @@ python moex_ivs_collector.py --repair --repair-secids Si80000BF5 \
 | `rates_implied` | Рыночные ожидания ставок (KK/RR/RF) | `implied_rate`, `implied_ruonia_fwd_pct`, кросс-чек RR↔RF, `series_rank`, `history_epoch` |
 | `rates` | **Только факт ЦБ** | `key_rate`, `ruonia` (реализованная история, SOAP Банка России) |
 | `rvi` | Индекс волатильности RVI | `rvi_value` |
-| `underlying_spot` | Споты базовых активов | `close` |
+| `underlying_spot` | Споты базовых активов (IMOEX/RTSI — индекс, USDRUBF/EURRUBF/CNYRUBF — FORTS `from/till`; живая проверка run#17) | `close` |
 
 ### `options_snapshot` — флаги вместо фильтров
 

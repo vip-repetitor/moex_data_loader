@@ -887,6 +887,8 @@ def load_board_directory(client: ISSClient, path: str) -> pd.DataFrame:
     """Текущий справочник инструментов (блок securities) рынка; пустой df при недоступности."""
     try:
         js = client.get_json(path, {"iss.only": "securities", "iss.meta": "off"})
+    except ISSBlockedError:
+        raise   # бан/троттлинг: fail-fast наверх (exit 3), а не пустой справочник и прогон вхолостую
     except Exception as e:  # noqa: BLE001
         log.warning("справочник %s недоступен: %s", path, e)
         return pd.DataFrame()
@@ -909,6 +911,8 @@ def load_series_directory(client: ISSClient, asset_codes: list[str]) -> pd.DataF
         try:
             js = client.get_json(SERIES_PATH, {"asset_code": asset, "iss.meta": "off"})
             rows_all = block_to_df(js, prefer=["series"])
+        except ISSBlockedError:
+            raise   # как в load_board_directory: не обходим fail-fast breaker'а
         except Exception as e:  # noqa: BLE001
             log.warning("серии %s: %s", asset, e)
         if "series_type" not in rows_all.columns:
@@ -919,6 +923,8 @@ def load_series_directory(client: ISSClient, asset_codes: list[str]) -> pd.DataF
                 qdf = block_to_df(jsq, prefer=["series"])
                 if not qdf.empty and "name" in qdf.columns:
                     quarterly_names = set(qdf["name"].astype(str))
+            except ISSBlockedError:
+                raise
             except Exception as e:  # noqa: BLE001
                 log.info("серии %s: Q-выборка недоступна (%s), квартальные — по эвристике", asset, e)
         if rows_all.empty:
