@@ -204,17 +204,26 @@ DEFAULT_POLICY = ("margined_futures", "american")
 # Условия (conditioning) — базовые активы. Пути: [П] для IMOEX (рабочий код из публикаций без
 # доски), остальные — [К] стандартный паттерн с доской. Переопределяется YAML (spot_sources).
 SPOT_SOURCES: list[dict[str, Any]] = [
-    {"ticker": "IMOEX",   "path": "history/engines/stock/markets/index/securities/IMOEX"},
-    {"ticker": "RTSI",    "path": "history/engines/stock/markets/index/boards/RTSI/securities/RTSI"},
+    # Индексы: основной кандидат — from/till (точечный день); ?date= на одиночной бумаге
+    # дату не фильтрует и тянет историю с начала листинга (run#16: FORTS с 2022 года).
+    {"ticker": "IMOEX", "paths": [
+        "history/engines/stock/markets/index/securities/IMOEX?from={d}&till={d}",
+        "history/engines/stock/markets/index/securities/IMOEX?date={d}"]},
+    {"ticker": "RTSI", "paths": [
+        "history/engines/stock/markets/index/boards/RTSI/securities/RTSI?from={d}&till={d}",
+        "history/engines/stock/markets/index/boards/RTSI/securities/RTSI?date={d}"]},
     # Валюты: CETS-доска мертва (run#14/#15: HTML/пусто), selt отдаёт 0 строк — USDRUBF/EURRUBF/CNYRUBF
-    # по сути FORTS-фьючерсы, поэтому основной путь — forts history ?date=; CETS from/till — фолбэк.
+    # по сути FORTS-фьючерсы: основной кандидат — FORTS from/till, затем FORTS ?date=, CETS — последний фолбэк.
     {"ticker": "USDRUBF", "paths": [
+        "history/engines/futures/markets/forts/securities/USDRUBF?from={d}&till={d}",
         "history/engines/futures/markets/forts/securities/USDRUBF?date={d}",
         "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF?from={d}&till={d}"]},
     {"ticker": "EURRUBF", "paths": [
+        "history/engines/futures/markets/forts/securities/EURRUBF?from={d}&till={d}",
         "history/engines/futures/markets/forts/securities/EURRUBF?date={d}",
         "history/engines/forex/markets/currencies/boards/CETS/securities/EURRUBF?from={d}&till={d}"]},
     {"ticker": "CNYRUBF", "paths": [
+        "history/engines/futures/markets/forts/securities/CNYRUBF?from={d}&till={d}",
         "history/engines/futures/markets/forts/securities/CNYRUBF?date={d}",
         "history/engines/forex/markets/currencies/boards/CETS/securities/CNYRUBF?from={d}&till={d}"]},
 ]
@@ -1480,13 +1489,22 @@ def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFram
             continue
         df = block_to_df(js, prefer=["history"])
         if df.empty:
+            log.info("spot %s: пустой ответ истории", src["ticker"])
             continue
+        # ?date= на одиночной бумаге дату игнорирует (вся история) — оставляем только день d,
+        # иначе строки чужих дат получат trade_date=d и спот закрытия будет не того дня (run#16).
+        if "TRADEDATE" in df.columns:
+            df = df[df["TRADEDATE"].astype(str).str[:10] == d]
+            if df.empty:
+                log.info("spot %s: нет строки на %s в ответе", src["ticker"], d)
+                continue
         out = pd.DataFrame({"trade_date": d, "ticker": src["ticker"]}, index=df.index)
         for name, cands in [("open", ["OPEN"]), ("high", ["HIGH"]), ("low", ["LOW"]),
                             ("close", ["CLOSE"]), ("volume", ["VOLUME", "VALTODAY"]),
                             ("num_trades", ["NUMTRADES"])]:
             out[name] = col_num(df, *cands) if name != "close" else no_zero(col_num(df, *cands))
         frames.append(out)
+        log.info("spot %s: %s строк на %s", src["ticker"], len(out), d)
     if not frames:
         return pd.DataFrame()
     return pd.concat(frames, ignore_index=True)

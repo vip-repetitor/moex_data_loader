@@ -221,3 +221,36 @@ def test_skip_existing_helpers(tmp_path: Path) -> None:
     touch("rates_implied/date=2025-06-02/all.parquet")
     assert m._date_fully_collected(tmp_path, "2025-06-02", ["futures", "rates_implied"], ["Si", "RI"], ["Si", "RI"]) is True
     assert m._date_fully_collected(tmp_path, "2025-06-03", ["futures"], ["Si", "RI"], ["Si", "RI"]) is False
+
+
+class _SpotStub:
+    """Фейковый клиент для collect_spot_history: первый кандидат падает, второй отдаёт
+    «всю историю» (как ?date= на одиночной бумаге в run#16) — фильтр по TRADEDATE обязан
+    оставить только запрошенный день."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_paginated(self, path, params=None, prefer=None, retries=None):
+        self.calls.append((path, params))
+        if params and "from" in params:
+            raise RuntimeError("dead candidate")
+        return {"history": {"columns": ["TRADEDATE", "OPEN", "HIGH", "LOW", "CLOSE", "VOLUME", "NUMTRADES"],
+                            "data": [["2025-06-01", 80.0, 81.0, 79.0, 80.5, 100, 5],
+                                     ["2025-06-02", 82.0, 83.0, 81.0, 82.5, 200, 7],
+                                     ["2025-06-03", 84.0, 85.0, 83.0, 84.5, 300, 9]]}}
+
+
+def test_spot_history_filters_tradedate_and_falls_through():
+    import moex_ivs_collector as mc
+    stub = _SpotStub()
+    cfg = {"spot_sources": [{"ticker": "USDRUBF", "paths": [
+        "history/engines/futures/markets/forts/securities/USDRUBF?from={d}&till={d}",
+        "history/engines/futures/markets/forts/securities/USDRUBF?date={d}"]}]}
+    out = mc.collect_spot_history(stub, "2025-06-02", cfg)
+    assert len(out) == 1
+    row = out.iloc[0]
+    assert row["ticker"] == "USDRUBF" and row["trade_date"] == "2025-06-02"
+    assert row["close"] == 82.5 and row["volume"] == 200
+    assert stub.calls[0][1] == {"from": "2025-06-02", "till": "2025-06-02"}
+    assert stub.calls[1][1] == {"date": "2025-06-02"}
