@@ -93,7 +93,7 @@ jobs:
               "index_boards": "engines/stock/markets/index/boards.json?iss.meta=off",
               "probe_limit500": "history/engines/futures/markets/forts/securities.json?date=2025-06-02&limit=500&start=0",
               "spot_fx_fromtill": "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF.json?from=2025-06-02&till=2025-06-02",
-              "spot_fx_selt": "history/engines/currency/markets/selt/securities/USDRUBF.json?date=2025-06-02",
+              "spot_fx_forts": "history/engines/futures/markets/forts/securities/USDRUBF.json?date=2025-06-02",
               "spot_fx_live": "engines/forex/markets/currencies/boards/CETS/securities/USDRUBF.json",
           }
           outdir = Path("probe"); outdir.mkdir(exist_ok=True)

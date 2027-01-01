@@ -206,20 +206,17 @@ DEFAULT_POLICY = ("margined_futures", "american")
 SPOT_SOURCES: list[dict[str, Any]] = [
     {"ticker": "IMOEX",   "path": "history/engines/stock/markets/index/securities/IMOEX"},
     {"ticker": "RTSI",    "path": "history/engines/stock/markets/index/boards/RTSI/securities/RTSI"},
-    # Валюты: CETS?date= в run#14 отдал HTML вместо JSON — кандидаты: from/till на той же доске,
-    # затем selt-доска currency engine. Порядок = приоритет; ретраи кандидатов дешёвые (см. collect_spot_history).
+    # Валюты: CETS-доска мертва (run#14/#15: HTML/пусто), selt отдаёт 0 строк — USDRUBF/EURRUBF/CNYRUBF
+    # по сути FORTS-фьючерсы, поэтому основной путь — forts history ?date=; CETS from/till — фолбэк.
     {"ticker": "USDRUBF", "paths": [
-        "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF?from={d}&till={d}",
-        "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF?date={d}",
-        "history/engines/currency/markets/selt/securities/USDRUBF?date={d}"]},
+        "history/engines/futures/markets/forts/securities/USDRUBF?date={d}",
+        "history/engines/forex/markets/currencies/boards/CETS/securities/USDRUBF?from={d}&till={d}"]},
     {"ticker": "EURRUBF", "paths": [
-        "history/engines/forex/markets/currencies/boards/CETS/securities/EURRUBF?from={d}&till={d}",
-        "history/engines/forex/markets/currencies/boards/CETS/securities/EURRUBF?date={d}",
-        "history/engines/currency/markets/selt/securities/EURRUBF?date={d}"]},
+        "history/engines/futures/markets/forts/securities/EURRUBF?date={d}",
+        "history/engines/forex/markets/currencies/boards/CETS/securities/EURRUBF?from={d}&till={d}"]},
     {"ticker": "CNYRUBF", "paths": [
-        "history/engines/forex/markets/currencies/boards/CETS/securities/CNYRUBF?from={d}&till={d}",
-        "history/engines/forex/markets/currencies/boards/CETS/securities/CNYRUBF?date={d}",
-        "history/engines/currency/markets/selt/securities/CNYRUBF?date={d}"]},
+        "history/engines/futures/markets/forts/securities/CNYRUBF?date={d}",
+        "history/engines/forex/markets/currencies/boards/CETS/securities/CNYRUBF?from={d}&till={d}"]},
 ]
 
 # Фильтры ликвидности из data_quality.filters (YAML-схема).
