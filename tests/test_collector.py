@@ -137,6 +137,87 @@ def test_live_state_roundtrip(tmp_path: Path) -> None:
     assert m._live_state_read(tmp_path) == {}
 
 
+def test_session_verify_never_sslcontext(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Регрессия run#13: verify для requests — путь/True, не SSLContext (stat: not SSLContext).
+
+    Явный ssl_context без MOEX_ISS_CA -> Session неприменима, urllib-fallback (_session None);
+    с MOEX_ISS_CA -> _verify равен пути bundle, сессия создана.
+    """
+    import ssl as _ssl
+    monkeypatch.delenv("MOEX_ISS_CA", raising=False)
+    monkeypatch.delenv("MOEX_ISS_NO_SESSION", raising=False)
+    client = m.ISSClient(ssl_context=_ssl.create_default_context())
+    assert client._session is None
+    monkeypatch.setenv("MOEX_ISS_CA", "/etc/ssl/certs/ca-certificates.crt")
+    client2 = m.ISSClient()
+    if m.requests is not None:
+        assert client2._session is not None
+        assert client2._verify == "/etc/ssl/certs/ca-certificates.crt"
+
+
 def test_selftest_smoke() -> None:
     """Полный офлайн selftest коллектора на фейковом ISS."""
     m.selftest()
+
+
+def test_window_breaker_intermittent_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Окно breaker'а: редкий успех не сбрасывает защиту (F,F,OK,F -> trip), дальше fail-fast."""
+    seq = iter(["fail", "fail", "ok", "fail"])
+    calls = {"n": 0}
+
+    def fetch(url: str):
+        """Заглушка транспорта: сценарий fail/fail/ok/fail, считаем вызовы."""
+        calls["n"] += 1
+        if next(seq) == "ok":
+            return 200, {}, b"{}"
+        raise m.urllib.error.URLError("timed out")
+
+    client = m.ISSClient(min_interval=0.0, retries=1, circuit_failures=3, timeout=1)
+    client._fetch = fetch  # type: ignore[method-assign]
+    monkeypatch.setattr(m.time, "sleep", lambda *_a: None)
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            client.get_json("engines")
+    assert client.get_json("engines") == {}          # редкий успех окно не сбрасывает
+    with pytest.raises(m.ISSBlockedError):
+        client.get_json("engines")                   # третий провал в окне -> trip
+    assert calls["n"] == 4
+    with pytest.raises(m.ISSBlockedError):
+        client.get_json("engines")                   # fail-fast без сети
+    assert calls["n"] == 4
+
+
+def test_page_limit_sent_to_paginated() -> None:
+    """--page-limit=500: пагинация шлёт limit=500 и склеивает страницы по cursor TOTAL."""
+    import json as _json
+    seen: list[str] = []
+
+    def fetch(url: str):
+        """Фейковый транспорт: одна страница с cursor TOTAL=1, запоминаем URL."""
+        seen.append(url)
+        body = {"history": {"columns": ["A"], "data": [[1]]},
+                "history.cursor": {"columns": ["INDEX", "TOTAL", "PAGESIZE"], "data": [[0, 1, 500]]}}
+        return 200, {}, _json.dumps(body).encode()
+
+    client = m.ISSClient(min_interval=0.0, retries=1, timeout=1, page_limit=500)
+    client._fetch = fetch  # type: ignore[method-assign]
+    out = client.get_paginated("history/engines/futures/markets/forts/securities", {"date": "2025-06-02"})
+    assert "limit=500" in seen[0], seen
+    assert out["history"]["data"] == [[1]]
+
+
+def test_skip_existing_helpers(tmp_path: Path) -> None:
+    """--skip-existing: дата считается собранной, только когда все партиции на месте."""
+    def touch(rel: str) -> None:
+        """Создаёт непустой фейковый файл партиции."""
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+
+    for asset in ("Si", "RI"):
+        touch(f"futures_snapshot/date=2025-06-02/{asset}/_{asset}.parquet")
+    assert m._date_fully_collected(tmp_path, "2025-06-02", ["futures"], ["Si", "RI"], ["Si", "RI", "Eu"]) is True
+    assert m._date_fully_collected(tmp_path, "2025-06-02", ["futures", "rates_implied"], ["Si", "RI"], ["Si", "RI"]) is False
+    touch("rates_implied/date=2025-06-02/all.parquet")
+    assert m._date_fully_collected(tmp_path, "2025-06-02", ["futures", "rates_implied"], ["Si", "RI"], ["Si", "RI"]) is True
+    assert m._date_fully_collected(tmp_path, "2025-06-03", ["futures"], ["Si", "RI"], ["Si", "RI"]) is False

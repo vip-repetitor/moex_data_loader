@@ -234,7 +234,7 @@ fwd = ((RF_next / RF_prev) ** (365 / days_between) − 1) · 100   [% годов
 | ⏱ Пейсинг между запросами | **1,0 с** | `--min-interval-s` / env `MOEX_ISS_MIN_INTERVAL_S` |
 | 🔁 Ретраи | 5 попыток, бэкофф с **полным джиттером** (потолок 60 с) | `MAX_RETRIES` |
 | 📩 `Retry-After` | уважаем (секунды и HTTP-дата), потолок 900 с | — |
-| 🛑 **Circuit breaker** | после **3** подряд недоступных запросов прогон останавливается с кодом 3 («похоже на троттлинг/бан IP»), дальнейшие запросы — fail-fast без сети | `--circuit-failures` / env `MOEX_ISS_CIRCUIT_FAILURES` |
+| 🛑 **Circuit breaker** | после **3 провалов в скользящем окне** из 10 последних запросов прогон останавливается с кодом 3 («похоже на троттлинг/бан IP»), дальнейшие запросы — fail-fast без сети | `--circuit-failures` / env `MOEX_ISS_CIRCUIT_FAILURES` |
 | 🧊 Пауза после бана | оператору рекомендуется повтор не раньше чем через **15 минут** (`BLOCK_COOLDOWN_S`) | — |
 | 🔌 Транспорт | `requests.Session` (keep-alive, пул соединений); нет requests или `MOEX_ISS_NO_SESSION=1` — urllib-fallback |
 | 🪪 User-Agent | `MOEX-IVS-Collector/2.1 (+github…)` — честная идентификация | — |
@@ -270,8 +270,9 @@ gu-st.ru» (скрипт живой пробы собирает его авто�
 |---|---|
 | `MOEX_ISS_CA` | Путь к CA-bundle с российским корнем (TLS к iss.moex.com) |
 | `MOEX_ISS_MIN_INTERVAL_S` / `--min-interval-s` | Пауза между запросами ISS, с (анти-бан пейсинг) |
-| `MOEX_ISS_CIRCUIT_FAILURES` / `--circuit-failures` | Останов прогона после N подряд недоступных запросов |
+| `MOEX_ISS_CIRCUIT_FAILURES` / `--circuit-failures` | Останов прогона после N провалов в окне breaker'а (скользящее окно из 10) |
 | `MOEX_ISS_NO_SESSION` | `1` — принудительный urllib-транспорт вместо requests.Session |
+| `MOEX_ISS_PAGE_LIMIT` / `--page-limit` | PAGESIZE пагинации ISS (по умолчанию 100 — документированный максимум; проба проверяет limit=500) |
 | `--config` | Путь к `ddpm_ivs_dataset_spec.yaml` |
 | `--from` / `--till` | Диапазон EOD-истории |
 | `--tables` | `options,futures,spot,rvi,rates,rates_implied` (подмножество через запятую) |
@@ -279,6 +280,7 @@ gu-st.ru» (скрипт живой пробы собирает его авто�
 | `--rates-csv` / `--rvi-csv` / `--cbr-meetings-csv` | Офлайн-подложки фактов ЦБ / RVI / календаря заседаний |
 | `--no-cbr` / `--no-iv` | Не ходить в SOAP ЦБ / не считать `iv_snapshot` |
 | `--live-loop` / `--live-interval-s` / `--live-cycles` | Live-демон: циклы снимков, минимальный интервал цикла (60 с по умолчанию), лимит циклов (0 = бесконечно) |
+| `--skip-existing` | EOD: даты с уже собранными партициями пропускаются (backfill «дырами» без лишнего трафика) |
 | `-v` | Verbose-лог (попытки запросов и паузы видны в debug) |
 
 ---

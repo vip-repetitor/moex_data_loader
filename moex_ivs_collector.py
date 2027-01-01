@@ -39,6 +39,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET  # SOAP Банка России (CBRClient)
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -76,7 +77,8 @@ ISS_BASE = "https://iss.moex.com/iss/"
 # circuit breaker (стоп прогона вместо часового долбления при бане).
 MIN_INTERVAL_S = float(os.environ.get("MOEX_ISS_MIN_INTERVAL_S", "1.0"))  # пауза между запросами ISS, с
 MAX_RETRIES = 5
-CIRCUIT_FAILURES = int(os.environ.get("MOEX_ISS_CIRCUIT_FAILURES", "3"))  # подряд проваленных запросов -> стоп
+CIRCUIT_FAILURES = int(os.environ.get("MOEX_ISS_CIRCUIT_FAILURES", "3"))  # провалов в окне breaker'а -> стоп
+PAGE_LIMIT = int(os.environ.get("MOEX_ISS_PAGE_LIMIT", "100"))    # PAGESIZE пагинации ISS (докум. максимум — 100)
 BLOCK_COOLDOWN_S = 900.0      # 15 мин — рекомендуемая пауза после сигналов троттлинга
 RETRY_BASE_S = 1.0            # база экспоненциального бэкоффа (полный джиттер)
 RETRY_CAP_S = 60.0            # потолок одной паузы бэкоффа без Retry-After
@@ -335,9 +337,10 @@ class ISSClient:
     timeout: int = 30
     retries: int = MAX_RETRIES
     ssl_context: Any = None        # напр. из MOEX_ISS_CA (российский корневой CA, см. README)
-    circuit_failures: int = CIRCUIT_FAILURES  # подряд проваленных запросов до останова прогона
+    circuit_failures: int = CIRCUIT_FAILURES  # провалов в окне исходов до останова прогона
+    page_limit: int = PAGE_LIMIT              # limit пагинации ISS (PAGESIZE, строка limit= в запросе)
     _last_call: float = field(default=0.0, repr=False)
-    _consecutive_failures: int = field(default=0, repr=False)
+    _outcomes: Any = field(default_factory=lambda: deque(maxlen=10), repr=False, compare=False)  # окно breaker'а
     _session: Any = field(default=None, repr=False, compare=False)  # requests.Session (keep-alive)
     _verify: Any = field(default=True, repr=False, compare=False)   # verify для Session: SSLContext/путь/True
 
@@ -354,19 +357,26 @@ class ISSClient:
         # Keep-alive сессия: один TLS-хендшейк на прогон вместо сотен (urllib открывает
         # новое соединение на каждый запрос — лишняя нагрузка и на нас, и на биржу).
         # MOEX_ISS_NO_SESSION=1 — принудительный urllib-fallback.
+        # ВНИМАНИЕ (регрессия run#13): requests/urllib3 не принимают SSLContext в verify —
+        # туда идут только путь к CA-bundle или True; контекст без пути -> urllib-fallback.
+        _ca_path = os.environ.get("MOEX_ISS_CA")
         if requests is not None and not os.environ.get("MOEX_ISS_NO_SESSION"):
-            try:
-                from requests.adapters import HTTPAdapter
-                sess = requests.Session()
-                adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0)
-                sess.mount("https://", adapter)
-                sess.mount("http://", adapter)
-                sess.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
-                self._session = sess
-                self._verify = self.ssl_context if self.ssl_context is not None else True
-            except Exception as e:  # noqa: BLE001
-                log.warning("requests.Session не создался (%s) — иду через urllib", e)
-                self._session = None
+            if self.ssl_context is not None and not _ca_path:
+                log.warning("задан явный ssl_context без MOEX_ISS_CA: verify=SSLContext "
+                            "неподдерживаем в requests — иду через urllib")
+            else:
+                try:
+                    from requests.adapters import HTTPAdapter
+                    sess = requests.Session()
+                    adapter = HTTPAdapter(pool_connections=2, pool_maxsize=4, max_retries=0)
+                    sess.mount("https://", adapter)
+                    sess.mount("http://", adapter)
+                    sess.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
+                    self._session = sess
+                    self._verify = _ca_path if _ca_path and Path(_ca_path).exists() else True
+                except Exception as e:  # noqa: BLE001
+                    log.warning("requests.Session не создался (%s) — иду через urllib", e)
+                    self._session = None
 
     def _throttle(self) -> None:
         """Пейсинг: не чаще одного запроса в min_interval секунд (анти-бан)."""
@@ -387,26 +397,36 @@ class ISSClient:
             return retry_after_s
         return random.uniform(0.0, min(RETRY_CAP_S, RETRY_BASE_S * (2 ** attempt)))
 
+    def _breaker_tripped(self) -> bool:
+        """Circuit breaker сработал: в скользящем окне последних исходов >= circuit_failures провалов.
+
+        Окно, а не «подряд»: на деградировавшем канале редкие случайные успехи не должны
+        сбрасывать защиту (run#12: таймауты пачками с редкими успехами — «подряд» не
+        набиралось, и прогон долбил биржу до shell-таймаута).
+        """
+        return sum(1 for ok in self._outcomes if not ok) >= self.circuit_failures
+
     def _blocked_error(self, url: str, err: BaseException | None) -> ISSBlockedError:
         """Текст останова circuit breaker'а: вероятен троттлинг/бан IP, долбёжка вредна."""
+        fails = sum(1 for ok in self._outcomes if not ok)
         tail = f" (последний: {url}: {err})" if err is not None else f" (перед: {url})"
         return ISSBlockedError(
-            f"ISS недоступен подряд {self._consecutive_failures} раз{tail}. "
+            f"ISS: {fails} провалов в последних {len(self._outcomes)} запросах{tail}. "
             f"Похоже на троттлинг/бан IP: прогон прерван, повторите запуск "
             f"не раньше чем через {BLOCK_COOLDOWN_S / 60:.0f} мин.")
 
     def _note_success(self) -> None:
-        """Любой успешный ответ сбрасывает счётчик circuit breaker'а."""
-        self._consecutive_failures = 0
+        """Успешный запрос фиксируется в окне breaker'а (старые провалы вытесняются)."""
+        self._outcomes.append(True)
 
     def _note_failure(self, url: str, err: BaseException | None) -> None:
-        """Фиксирует полный провал одного запроса (все ретраи исчерпаны).
+        """Фиксирует полный провал одного запроса (все ретраи исчерпаны) в окне исходов.
 
-        После CIRCUIT_FAILURES провалов подряд поднимает ISSBlockedError; дальнейшие
-        запросы блокируются fail-fast в начале get_json (в сеть не ходим).
+        После CIRCUIT_FAILURES провалов в окне из 10 последних запросов поднимает
+        ISSBlockedError; дальнейшие запросы блокируются fail-fast в начале get_json.
         """
-        self._consecutive_failures += 1
-        if self._consecutive_failures >= self.circuit_failures:
+        self._outcomes.append(False)
+        if self._breaker_tripped():
             raise self._blocked_error(url, err)
 
     def _fetch(self, url: str) -> tuple[int, Any, bytes]:
@@ -447,7 +467,7 @@ class ISSClient:
             head, sep, qs = url.partition("?")
             if not head.endswith((".json", ".xml", ".csv")):
                 url = head + ".json" + (sep + qs if sep else "")
-        if self._consecutive_failures >= self.circuit_failures:
+        if self._breaker_tripped():
             raise self._blocked_error(url, None)   # fail-fast: breaker уже сработал, в сеть не ходим
         net_errors: tuple[type[BaseException], ...] = (urllib.error.URLError, TimeoutError, ConnectionError)
         if requests is not None:
@@ -490,6 +510,7 @@ class ISSClient:
         Возвращает {имя_блока: {"columns": [...], "data": [[...], ...]}} (как в ответе ISS).
         """
         params = dict(params or {})
+        params.setdefault("limit", self.page_limit)
         start = 0
         cols: list[str] | None = None
         rows: list[list] = []
@@ -536,7 +557,7 @@ class ISSClient:
             total = cursor.get("TOTAL")
             if total is not None and start + len(block["data"]) >= total:
                 break
-            if total is None and len(block["data"]) < PAGE_SIZE:
+            if total is None and len(block["data"]) < self.page_limit:
                 break           # курсора нет, а страница короткая — дальше пусто
             start += len(block["data"])
         assert block_name is not None  # ordered непуст — блок выбран на первой странице
@@ -1405,7 +1426,7 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
     out["underlying_asset"] = parsed[0]
     out["expiration_date"] = parsed[1]
     _exp_hist = out["last_trade_date"].where(out["last_trade_date"].astype(str).str.match(r"\d{4}-\d{2}-\d{2}"))
-    out["expiration_date"] = _exp_hist.fillna(out["expiration_date"])
+    out["expiration_date"] = _exp_hist.combine_first(out["expiration_date"].astype(object)).astype(object)
     out["expiration_is_approx"] = out["expiration_date"].isna() | out["expiration_date"].eq(parsed[1])
     if directory is not None and not directory.empty and "SECID" in directory.columns:
         dirinfo = directory.drop_duplicates("SECID").set_index("SECID").reindex(out["secid"])
@@ -2934,6 +2955,46 @@ def _apply_mismatch_to_options(options: pd.DataFrame, iv: pd.DataFrame) -> pd.Da
     return options
 
 
+def _partition_done(out_dir: Path, table: str, ds: str, asset: str | None = None) -> bool:
+    """Партиция таблицы на месте и непуста (для --skip-existing): как laid_out в save_partition."""
+    base = Path(out_dir) / table / f"date={ds}"
+    path = (base / asset / f"_{asset}.parquet") if asset else (base / "all.parquet")
+    return path.exists() and path.stat().st_size > 0
+
+
+def _date_fully_collected(out_dir: Path, ds: str, tables: list[str],
+                          assets_filter: list[str] | None, fut_assets_all: list[str]) -> bool:
+    """Все ли запрошенные таблицы за дату уже собраны (--skip-existing; backfill «дырами»).
+
+    Для futures/options партиции идут по активам: требуемые активы — фильтр --assets,
+    иначе все активы справочника фьючерсов этого прогона. rates_implied/rates/rvi лежат
+    одним all.parquet. Хотя бы одной таблицы не хватает — дату собираем (идемпотентная
+    перезапись существующих партиций при этом безопасна).
+    """
+    assets: list[str | None] = []
+    assets.extend(assets_filter or fut_assets_all or [])
+    if not assets:
+        assets = [None]
+    for table in tables:
+        if table in ("futures", "options"):
+            tname = "futures_snapshot" if table == "futures" else "options_snapshot"
+            if not all(_partition_done(out_dir, tname, ds, a) for a in assets):
+                return False
+        elif table == "rates_implied":
+            if not _partition_done(out_dir, "rates_implied", ds):
+                return False
+        elif table == "spot":
+            if not list((Path(out_dir) / "underlying_spot" / f"date={ds}").rglob("*.parquet")):
+                return False
+        elif table == "rvi":
+            if not _partition_done(out_dir, "rvi", ds):
+                return False
+        elif table == "rates":
+            if not _partition_done(out_dir, "rates", ds):
+                return False
+    return True
+
+
 def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     """EOD-прогон: справочники один раз, история по датам --from..--till, идемпотентная атомарная запись партиций."""
     out_dir = Path(args.out)
@@ -2943,6 +3004,9 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     _assets = [a.strip() for a in (args.assets or "").split(",") if a.strip()]
     _need_series = "options" in tables or ("iv" in tables or not getattr(args, "no_iv", False))
     opt_dir, fut_dir, series_dir = _load_directories(client, config, _assets or None, _need_series)
+    _fut_asset_col = "underlying_asset" if "underlying_asset" in fut_dir.columns else \
+        "ASSETCODE" if "ASSETCODE" in fut_dir.columns else None
+    fut_assets_all = sorted({str(a) for a in fut_dir[_fut_asset_col].dropna().unique()}) if _fut_asset_col else []
     _maybe_cbr(args, args.from_date, args.till_date)
     if "rvi" in tables:
         args._rvi_cache = load_rvi_range(client, args.from_date, args.till_date, getattr(args, "rvi_csv", None))
@@ -2954,6 +3018,13 @@ def run_eod(client: ISSClient, args: argparse.Namespace, config: dict) -> None:
     while d <= d1:
         ds = d.isoformat()
         log.info("=== %s ===", ds)
+        if getattr(args, "skip_existing", False) and _date_fully_collected(
+                out_dir, ds, tables, _assets or None, fut_assets_all):
+            log.info("=== %s === пропущено (--skip-existing: партиции уже собраны)", ds)
+            for _t in tables:
+                _report_row(report, ds, _t, None, "skip-existing: партиции уже на месте")
+            d += timedelta(days=1)
+            continue
         futures, options, iv_on, expected = _collect_history_frames(
             client, ds, args, tables, config, opt_dir, fut_dir, series_dir, report)
         spot = pd.DataFrame()
@@ -3131,7 +3202,7 @@ def _live_daemon(client: ISSClient, args: argparse.Namespace, config: dict) -> N
         except KeyboardInterrupt:
             log.info("live-демон: остановлен оператором на цикле %d", cycle)
             return
-        if client._consecutive_failures >= client.circuit_failures:
+        if client._breaker_tripped():
             blocked = True   # коллекторы могли проглотить ISSBlockedError — проверяем счётчик
         if blocked:
             state["blocks"] = int(state.get("blocks") or 0) + 1
@@ -3143,7 +3214,7 @@ def _live_daemon(client: ISSClient, args: argparse.Namespace, config: dict) -> N
             except KeyboardInterrupt:
                 log.info("live-демон: остановлен оператором во время паузы")
                 return
-            client._consecutive_failures = 0   # после кулдауна начинаем с чистого счётчика
+            client._outcomes.clear()   # после кулдауна начинаем с чистого окна
             continue
         state["blocks"] = 0
         _live_state_write(out_dir, state)
@@ -3702,6 +3773,10 @@ def main() -> None:
                     help="минимальный интервал между циклами live-демона, с (по умолчанию 60)")
     ap.add_argument("--live-cycles", type=int, default=0,
                     help="число циклов live-демона; 0 = бесконечно (до Ctrl-C)")
+    ap.add_argument("--page-limit", type=int, default=None,
+                    help="PAGESIZE пагинации ISS (по умолчанию MOEX_ISS_PAGE_LIMIT или 100)")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="eod: даты с уже собранными партициями не пересобирать (backfill без лишнего трафика)")
     ap.add_argument("--selftest", action="store_true", help="офлайн-проверка парсеров и фильтров")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
@@ -3729,6 +3804,8 @@ def main() -> None:
         client_kwargs["min_interval"] = args.min_interval_s
     if getattr(args, "circuit_failures", None) is not None:
         client_kwargs["circuit_failures"] = args.circuit_failures
+    if getattr(args, "page_limit", None) is not None:
+        client_kwargs["page_limit"] = args.page_limit
     client = ISSClient(**client_kwargs)
     try:
         if args.diagnose_rvi:

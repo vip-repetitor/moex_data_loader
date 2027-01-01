@@ -91,6 +91,7 @@ jobs:
               "sec_RFZ6": "securities/RFZ6.json?iss.json=extended&iss.meta=off",
             "rvi_description": "securities/RVI.json?iss.meta=off&iss.only=description",
               "index_boards": "engines/stock/markets/index/boards.json?iss.meta=off",
+              "probe_limit500": "history/engines/futures/markets/forts/securities.json?date=2025-06-02&limit=500&start=0",
           }
           outdir = Path("probe"); outdir.mkdir(exist_ok=True)
           for name, rel in urls.items():
