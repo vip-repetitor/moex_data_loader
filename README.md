@@ -154,9 +154,13 @@ python moex_ivs_collector.py --repair --repair-secids Si80000BF5 \
 ### `iv_snapshot` — волатильность
 
 Собственная IV считается обращением премии Black-76 (решатель на отрезке
-`[1e-4, 5.0]`, точность `1e-6`) по `settle_price_day` [Ж] — дневному
-клиринг-benchmark'у; биржевая IV — из option-calc. Расхождение > 2 п.п. →
-`iv_mismatch_flag`/`suspicious_iv`.
+`[1e-4, 5.0]`, точность `1e-6`): primary — из mid (live) или settle (EOD);
+отдельная колонка `iv_settlepriceday` — из `SETTLEPRICE_DAY` [Ж], дневного
+клиринг-benchmark'а. Биржевая IV — из option-calc. Расхождение > 2 п.п. →
+`iv_mismatch_flag`/`suspicious_iv`. Ограничение приближения: маржируемые
+американские опционы инвертируются европейской формулой Black-76 без премии
+раннего исполнения и без дисконтирования (discount=1) — IV глубоко ITM-ячеек
+смещена; премиальные европейские — Black с `F=S·exp(rT)`.
 
 ---
 
