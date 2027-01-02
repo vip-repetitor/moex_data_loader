@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 data/
+certs/moex_ca_bundle.pem
+certs/*.new
+probe-partitions.zip

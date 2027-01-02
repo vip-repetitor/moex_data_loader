@@ -208,9 +208,11 @@ SPOT_SOURCES: list[dict[str, Any]] = [
     # дату не фильтрует и тянет историю с начала листинга (run#16: FORTS с 2022 года).
     {"ticker": "IMOEX", "paths": [
         "history/engines/stock/markets/index/securities/IMOEX?from={d}&till={d}",
+        "history/engines/stock/markets/index/boards/SNDX/securities/IMOEX?from={d}&till={d}",
         "history/engines/stock/markets/index/securities/IMOEX?date={d}"]},
     {"ticker": "RTSI", "paths": [
         "history/engines/stock/markets/index/boards/RTSI/securities/RTSI?from={d}&till={d}",
+        "history/engines/stock/markets/index/boards/SNDX/securities/RTSI?from={d}&till={d}",
         "history/engines/stock/markets/index/boards/RTSI/securities/RTSI?date={d}"]},
     # Валюты: CETS-доска мертва (run#14/#15: HTML/пусто), selt отдаёт 0 строк — USDRUBF/EURRUBF/CNYRUBF
     # по сути FORTS-фьючерсы: основной кандидат — FORTS from/till, затем FORTS ?date=, CETS — последний фолбэк.
@@ -395,6 +397,10 @@ class ISSClient:
                     log.warning("requests.Session не создался (%s) — иду через urllib", e)
                     self._session = None
 
+        # Окно breaker'а обязано вмещать circuit_failures провалов: при maxlen=10 и
+        # --circuit-failures > 10 защита была недостижима (аудит 2027-01-02).
+        self._outcomes = deque(self._outcomes, maxlen=max(10, int(self.circuit_failures)))
+
     def _throttle(self) -> None:
         """Пейсинг: не чаще одного запроса в min_interval секунд (анти-бан)."""
         now = time.monotonic()
@@ -455,7 +461,10 @@ class ISSClient:
         (URLError/RequestException/Timeout) пробрасывает вызывающему.
         """
         if self._session is not None:
-            resp = self._session.get(url, timeout=self.timeout, verify=self._verify)
+            # Таймаут кортежем (connect, read): мёртвый канал (ConnectTimeout пачками,
+            # пробы runs 19/20) детектируется за ~5 с вместо 30 — breaker останавливает
+            # прогон за минуты, а не за четверть часа долбёжки в таймаут.
+            resp = self._session.get(url, timeout=(5, self.timeout), verify=self._verify)
             return resp.status_code, resp.headers, resp.content
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
         try:
@@ -1474,41 +1483,48 @@ def collect_futures_history(client: ISSClient, d: str, directory: pd.DataFrame,
 
 
 def collect_spot_history(client: ISSClient, d: str, config: dict) -> pd.DataFrame:
-    """underlying_spot: OHLC базовых активов (пути из YAML spot_sources или SPOT_SOURCES)."""
+    """underlying_spot: OHLC базовых активов (пути из YAML spot_sources или SPOT_SOURCES).
+
+    Кандидаты путей перебираются ПО ПОРЯДКУ, пока один не даст непустую историю на день d:
+    недоступность (исключение), пустой block history (класс selt-ответов, run#15) и строки
+    только чужих дат (?date= игнорирует дату, run#16) — всё это «кандидат не годится»,
+    а не успех. После трипа breaker'а кандидаты отваливаются fail-fast без сети (дёшево),
+    поэтому изоляция тикеров друг от друга сохраняется.
+    """
     sources: list[dict[str, Any]] = (config.get("spot_sources") or SPOT_SOURCES) if config else SPOT_SOURCES
     frames = []
     for src in sources:
-        js = None
         tpl_list = src.get("paths") or ([src["path"]] if src.get("path") else [])
+        out: pd.DataFrame | None = None
         for ci, tpl in enumerate(tpl_list):
             path_part, _, qs = tpl.partition("?")
             params = {"from": d, "till": d} if "from=" in qs else {"date": d}
             try:
                 js = client.get_paginated(path_part, params, prefer=["history"],
                                           retries=2 if ci == 0 else 1)
-                break
             except Exception as e:  # noqa: BLE001 — кандидат мёртв, пробуем следующий
                 log.info("spot %s кандидат %s недоступен (%s)", src["ticker"], path_part, e)
-                js = None
-        if js is None:
-            log.warning("spot %s: ни один путь-кандидат не ответил", src["ticker"])
-            continue
-        df = block_to_df(js, prefer=["history"])
-        if df.empty:
-            log.info("spot %s: пустой ответ истории", src["ticker"])
-            continue
-        # ?date= на одиночной бумаге дату игнорирует (вся история) — оставляем только день d,
-        # иначе строки чужих дат получат trade_date=d и спот закрытия будет не того дня (run#16).
-        if "TRADEDATE" in df.columns:
-            df = df[df["TRADEDATE"].astype(str).str[:10] == d]
-            if df.empty:
-                log.info("spot %s: нет строки на %s в ответе", src["ticker"], d)
                 continue
-        out = pd.DataFrame({"trade_date": d, "ticker": src["ticker"]}, index=df.index)
-        for name, cands in [("open", ["OPEN"]), ("high", ["HIGH"]), ("low", ["LOW"]),
-                            ("close", ["CLOSE"]), ("volume", ["VOLUME", "VALTODAY"]),
-                            ("num_trades", ["NUMTRADES"])]:
-            out[name] = col_num(df, *cands) if name != "close" else no_zero(col_num(df, *cands))
+            df = block_to_df(js, prefer=["history"])
+            if df.empty:
+                log.info("spot %s кандидат %s: пустой ответ истории", src["ticker"], path_part)
+                continue
+            # ?date= на одиночной бумаге дату игнорирует (вся история) — оставляем только день d,
+            # иначе строки чужих дат получат trade_date=d и спот закрытия будет не того дня (run#16).
+            if "TRADEDATE" in df.columns:
+                df = df[df["TRADEDATE"].astype(str).str[:10] == d]
+                if df.empty:
+                    log.info("spot %s кандидат %s: нет строки на %s", src["ticker"], path_part, d)
+                    continue
+            out = pd.DataFrame({"trade_date": d, "ticker": src["ticker"]}, index=df.index)
+            for name, cands in [("open", ["OPEN"]), ("high", ["HIGH"]), ("low", ["LOW"]),
+                                ("close", ["CLOSE"]), ("volume", ["VOLUME", "VALTODAY"]),
+                                ("num_trades", ["NUMTRADES"])]:
+                out[name] = col_num(df, *cands) if name != "close" else no_zero(col_num(df, *cands))
+            break
+        if out is None:
+            log.warning("spot %s: ни один путь-кандидат не дал данных на %s", src["ticker"], d)
+            continue
         frames.append(out)
         log.info("spot %s: %s строк на %s", src["ticker"], len(out), d)
     if not frames:
@@ -3240,6 +3256,12 @@ def _live_daemon(client: ISSClient, args: argparse.Namespace, config: dict) -> N
             _live_snapshot_once(client, args, config)
         except ISSBlockedError as e:
             log.warning("live-демон: %s", e)
+            blocked = True
+        except RuntimeError as e:
+            # Транспорт исчерпал ретраи, но breaker не сорвался ("ISS недоступен после N
+            # попыток"): демон не умирает трейсбеком — тот же кулдаун, что при троттлинге
+            # (аудит 2027-01-02). Программные ошибки (KeyError и т.п.) по-прежнему фатальны.
+            log.warning("live-демон: срез не собрался (%s) — пауза %.0f мин", e, BLOCK_COOLDOWN_S / 60)
             blocked = True
         except KeyboardInterrupt:
             log.info("live-демон: остановлен оператором на цикле %d", cycle)

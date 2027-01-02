@@ -277,3 +277,88 @@ def test_directory_loaders_propagate_blocked_error():
         mc.load_series_directory(_DirStub(blocked), ["Si"])
     # Обычная сетевая ошибка по-прежнему деградирует в пустой справочник (не падаем).
     assert mc.load_board_directory(_DirStub(RuntimeError("boom")), "x").empty
+
+
+def test_breaker_window_holds_configured_failures() -> None:
+    """--circuit-failures=12: окно deque обязано вместить порог (иначе breaker недостижим)."""
+    client = m.ISSClient(min_interval=0.0, retries=1, circuit_failures=12, timeout=1)
+    for _ in range(11):
+        client._note_failure("x", RuntimeError("boom"))
+    with pytest.raises(m.ISSBlockedError):
+        client._note_failure("x", RuntimeError("boom"))
+
+
+class _SpotEmptyStub:
+    """Первый кандидат spot отвечает валидным, но ПУСТЫМ history (класс selt, run#15):
+    сборщик обязан перейти к следующему кандидату, а не считать это успехом."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get_paginated(self, path, params=None, prefer=None, retries=None):
+        self.calls.append(path)
+        if len(self.calls) == 1:
+            return {"history": {"columns": ["TRADEDATE", "OPEN", "HIGH", "LOW", "CLOSE"],
+                                "data": []}}
+        return {"history": {"columns": ["TRADEDATE", "OPEN", "HIGH", "LOW", "CLOSE", "VOLUME", "NUMTRADES"],
+                            "data": [["2025-06-02", 82.0, 83.0, 81.0, 82.5, 200, 7]]}}
+
+
+def test_spot_empty_candidate_falls_through() -> None:
+    """Пустой-но-валидный ответ первого кандидата spot не блокирует второй."""
+    stub = _SpotEmptyStub()
+    cfg = {"spot_sources": [{"ticker": "USDRUBF", "paths": [
+        "history/engines/currency/markets/selt/securities/USDRUBF?date={d}",
+        "history/engines/futures/markets/forts/securities/USDRUBF?from={d}&till={d}"]}]}
+    out = m.collect_spot_history(stub, "2025-06-02", cfg)
+    assert len(stub.calls) == 2
+    assert len(out) == 1 and out.iloc[0]["close"] == 82.5
+
+
+def test_live_daemon_survives_transient_runtime_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Демон переживает RuntimeError исчерпания ретраев ниже порога breaker'а: кулдаун и следующий цикл."""
+    import types
+    calls = {"n": 0}
+
+    def flaky(client, args, config):
+        """Первый срез — транспортный RuntimeError, второй — успех."""
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("ISS недоступен после 5 попыток: тест")
+
+    monkeypatch.setattr(m, "_live_snapshot_once", flaky)
+    monkeypatch.setattr(m, "BLOCK_COOLDOWN_S", 0)
+    args = types.SimpleNamespace(out=str(tmp_path), live_interval_s=0, live_cycles=2)
+    m._live_daemon(m.ISSClient(min_interval=0.0, timeout=1), args, {})
+    assert calls["n"] == 2
+
+
+def test_session_uses_split_connect_read_timeout() -> None:
+    """Session.get получает timeout=(connect 5 c, read 30 c): мёртвый канал ловится за ~5 с, не за 30."""
+    seen: dict = {}
+
+    class _Resp:
+        """Минимальный ответ фейковой сессии."""
+        status_code = 200
+        headers: dict = {}
+        content = b"{}"
+
+    class _FakeSession:
+        """Фейковая requests.Session: запоминает kwargs вызова get."""
+
+        def get(self, url, timeout=None, verify=None):
+            """Возвращает успешный пустой JSON и запоминает таймаут."""
+            seen["timeout"] = timeout
+            return _Resp()
+
+    client = m.ISSClient(min_interval=0.0, retries=1, timeout=30)
+    client._session = _FakeSession()  # type: ignore[method-assign]
+    assert client.get_json("engines") == {}
+    assert seen["timeout"] == (5, 30)
+
+
+def test_spot_sources_have_sndx_board_candidates() -> None:
+    """Индексы IMOEX/RTSI: в кандидатах есть boards/SNDX (документированный паттерн ISS)."""
+    paths = [p for s in m.SPOT_SOURCES for p in s.get("paths", [])]
+    assert any("boards/SNDX/securities/IMOEX" in p for p in paths)
+    assert any("boards/SNDX/securities/RTSI" in p for p in paths)
