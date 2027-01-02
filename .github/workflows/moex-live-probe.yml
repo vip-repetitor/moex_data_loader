@@ -166,6 +166,44 @@ jobs:
             exit 1
           fi
 
+      - name: RI options diagnostic (assetcode probe)
+        continue-on-error: true
+        run: |
+          timeout 600 python -u - <<'PY' 2>&1 | tee probe/ri_options.log
+          from moex_ivs_collector import ISSClient, block_to_df
+          client = ISSClient()
+          def dump(label, df, cols):
+              """Печатает число строк и первые 4 с маркером RI_OPTIONS (попадают в отчёт)."""
+              print(f"RI_OPTIONS {label}: строк={len(df)}")
+              if not df.empty:
+                  sub = df[[c for c in cols if c in df.columns]]
+                  for line in sub.head(4).to_string(index=False).splitlines():
+                      print(f"RI_OPTIONS {line}")
+          try:
+              js = client.get_json("engines/futures/markets/options/securities",
+                                   {"assetcode": "RI", "iss.only": "securities", "iss.meta": "off"}, retries=2)
+              dump("live board assetcode=RI", block_to_df(js, prefer=["securities"]),
+                   ["SECID", "SHORTNAME", "ASSETCODE", "STRIKE", "CALLPUT", "EXPIRATIONDATE", "BOARDID"])
+          except Exception as e:
+              print(f"RI_OPTIONS live board assetcode=RI FAILED: {e!r}")
+          try:
+              js = client.get_paginated("history/engines/futures/markets/options/securities",
+                                        {"date": "2026-10-01"}, prefer=["history"])
+              df = block_to_df(js, prefer=["history"])
+              print(f"RI_OPTIONS history 2026-10-01 без фильтра: строк={len(df)}")
+              if "ASSETCODE" in df.columns:
+                  assets = sorted({str(a) for a in df["ASSETCODE"].dropna().unique()})
+                  print(f"RI_OPTIONS ASSETCODE values: {assets}")
+                  sub = df[df["ASSETCODE"].astype(str) == "RI"]
+              else:
+                  sub = df.iloc[0:0]
+              dump("history ASSETCODE=RI (локально)", sub,
+                   ["SECID", "SHORTNAME", "ASSETCODE", "TRADEDATE", "STRIKE", "CALLPUT",
+                    "SETTLEPRICE", "SETTLEPRICEDAY", "VOLUME", "OPENPOSITION", "EXPIRATIONDATE"])
+          except Exception as e:
+              print(f"RI_OPTIONS history FAILED: {e!r}")
+          PY
+
       - name: EOD sample rate futures (KK/RR/RF)
         run: |
           timeout 900 python -u moex_ivs_collector.py --mode eod --from "${EOD_DATE}" --till "${EOD_DATE}" \
@@ -274,7 +312,7 @@ jobs:
                   lines.append(f"- list: {len(data)} items; first=`{trunc(data[0] if data else None, 400)}`")
               lines.append("")
           lines.append("### Collector log highlights")
-          keys = ("WARNING", "ERROR", "пуст", "строк", "rates_implied", "options_snapshot", "futures_snapshot", "endpoint", "RVI", "справочники", "RR_DEPTH")
+          keys = ("WARNING", "ERROR", "пуст", "строк", "rates_implied", "options_snapshot", "futures_snapshot", "endpoint", "RVI", "справочники", "RR_DEPTH", "RI_OPTIONS")
           for lf in sorted(Path("probe").glob("*.log")):
               lines.append(f"#### {lf.name}")
               try:
