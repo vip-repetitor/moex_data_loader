@@ -10,7 +10,9 @@ on:
       - ddpm_ivs_dataset_spec.yaml
       - requirements.txt
   schedule:
-    - cron: "0 6 * * 1"   # еженедельная диагностика канала GitHub→ISS (гибрид: Actions = пробы)
+    - cron: "0 20 * * 1"   # еженедельная диагностика канала GitHub→ISS (гибрид: Actions = пробы);
+                           # 20:00 UTC — наблюдаемое рабочее окно: успехи runs 14–18 были ~20:00 UTC,
+                           # провалы кластеризовались 03:00–06:00 UTC (runs 8/9/11, 19/20)
   workflow_dispatch:
     inputs:
       eod_date:
@@ -21,9 +23,14 @@ on:
         description: Дата EOD-сэмпла опционов/фьючерсов
         required: false
         default: "2025-06-02"
+      attempt_no:
+        description: "Номер попытки (авто-перезапуск при мёртвом канале; вручную не трогать)"
+        required: false
+        default: "1"
 
 permissions:
-  contents: read
+  contents: write   # релиз-ассеты с партициями: probe-data-<run>-<attempt> (стабильная ссылка на файл)
+  actions: write    # авто-перезапуск пробы на свежем раннере при мёртвом канале
   pull-requests: write
   issues: write
 
@@ -50,21 +57,38 @@ jobs:
       - name: Russian Trusted CA for MOEX ISS
         run: |
           mkdir -p certs
-          curl -fsSL -o certs/russian_trusted_root_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
-          curl -fsSL -o certs/russian_trusted_sub_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt
+          # Корень и sub-CA лежат в репозитории (certs/) — первичный источник с пинами
+          # отпечатков; gu-st.ru — только фолбэк, если файлов в репозитории нет
+          # (раньше gu-st.ru отдавал битый PEM — run 52879938395).
+          if [ ! -f certs/russian_trusted_root_ca_pem.crt ]; then
+            curl -fsSL -o certs/russian_trusted_root_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
+          fi
+          if [ ! -f certs/russian_trusted_sub_ca_pem.crt ]; then
+            curl -fsSL -o certs/russian_trusted_sub_ca_pem.crt https://gu-st.ru/content/lending/russian_trusted_sub_ca_pem.crt \
+              || echo "::warning::sub CA с gu-st.ru недоступен — bundle только с root (ISS шлёт промежуточный сертификат сама)"
+          fi
           for f in certs/russian_trusted_root_ca_pem.crt certs/russian_trusted_sub_ca_pem.crt; do
+            [ -f "$f" ] || continue
             openssl x509 -in "$f" -out "$f.new" 2>/dev/null || openssl x509 -inform DER -in "$f" -out "$f.new"
             mv "$f.new" "$f"
           done
-          FP=$(openssl x509 -in certs/russian_trusted_root_ca_pem.crt -noout -fingerprint -sha256 | cut -d= -f2)
-          echo "Russian Trusted Root CA SHA256 fingerprint: $FP"
-          test "$FP" = "D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31"
-          cat /etc/ssl/certs/ca-certificates.crt certs/russian_trusted_root_ca_pem.crt certs/russian_trusted_sub_ca_pem.crt > certs/moex_ca_bundle.pem
+          FP_ROOT=$(openssl x509 -in certs/russian_trusted_root_ca_pem.crt -noout -fingerprint -sha256 | cut -d= -f2)
+          echo "Russian Trusted Root CA SHA256 fingerprint: $FP_ROOT"
+          test "$FP_ROOT" = "D2:6D:2D:02:31:B7:C3:9F:92:CC:73:85:12:BA:54:10:35:19:E4:40:5D:68:B5:BD:70:3E:97:88:CA:8E:CF:31"
+          cat /etc/ssl/certs/ca-certificates.crt certs/russian_trusted_root_ca_pem.crt > certs/moex_ca_bundle.pem
+          if [ -f certs/russian_trusted_sub_ca_pem.crt ]; then
+            FP_SUB=$(openssl x509 -in certs/russian_trusted_sub_ca_pem.crt -noout -fingerprint -sha256 | cut -d= -f2)
+            echo "Russian Trusted Sub CA SHA256 fingerprint: $FP_SUB"
+            test "$FP_SUB" = "21:55:78:50:36:C9:00:DB:B5:F1:BB:2A:15:69:C8:0C:55:59:5B:D6:BF:94:86:7A:29:BB:DD:BC:7D:88:A3:F2"
+            cat certs/russian_trusted_sub_ca_pem.crt >> certs/moex_ca_bundle.pem
+          fi
           python -c "import ssl; ssl.create_default_context(cafile='certs/moex_ca_bundle.pem'); print('CA bundle OK')"
           echo "MOEX_ISS_CA=$GITHUB_WORKSPACE/certs/moex_ca_bundle.pem" >> "$GITHUB_ENV"
           echo "SSL_CERT_FILE=$GITHUB_WORKSPACE/certs/moex_ca_bundle.pem" >> "$GITHUB_ENV"
           sudo cp certs/russian_trusted_root_ca_pem.crt /usr/local/share/ca-certificates/russian_trusted_root_ca.crt
-          sudo cp certs/russian_trusted_sub_ca_pem.crt /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt
+          if [ -f certs/russian_trusted_sub_ca_pem.crt ]; then
+            sudo cp certs/russian_trusted_sub_ca_pem.crt /usr/local/share/ca-certificates/russian_trusted_sub_ca.crt
+          fi
           sudo update-ca-certificates
 
       - name: Probe ISS endpoints (curl + JSON summary)
@@ -135,7 +159,12 @@ jobs:
         run: |
           timeout 900 python -u moex_ivs_collector.py --mode eod --from "${OPTIONS_DATE}" --till "${OPTIONS_DATE}" \
             --tables options,futures,spot --no-cbr --assets Si,RI,Eu,BR --out data/raw 2>&1 | tee "probe/collector_${OPTIONS_DATE}.log"
-        continue-on-error: true
+          # Честный статус: пустой сбор = мёртвый канал, а не success (runs 19/20).
+          # Шаг без continue-on-error: job краснеет, но if: always() шаги (отчёт/артефакт) всё равно выполнятся.
+          if ! find data/raw/options_snapshot -name '*.parquet' -print -quit 2>/dev/null | grep -q .; then
+            echo "::error::EOD options: ни одной партиции не собрано — канал GitHub→ISS мёртв (лог probe/collector_${OPTIONS_DATE}.log)"
+            exit 1
+          fi
 
       - name: EOD sample rate futures (KK/RR/RF)
         run: |
@@ -329,3 +358,50 @@ jobs:
             data/raw/
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Publish partitions as release asset
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! find data/raw -name '*.parquet' -print -quit 2>/dev/null | grep -q .; then
+            echo "Партиций нет — релиз пропускаем."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import zipfile
+          from pathlib import Path
+          root = Path("data/raw")
+          with zipfile.ZipFile("probe-partitions.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(root.rglob("*.parquet")):
+                  z.write(p, p.relative_to(root))
+          print("zip с партициями собран")
+          PY
+          TAG="probe-data-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" probe-partitions.zip --clobber
+          else
+            gh release create "$TAG" probe-partitions.zip --target "$GITHUB_SHA" \
+              --title "MOEX partitions (run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT)" \
+              --notes "Живые EOD-партиции data/raw, собранные пробой $GITHUB_RUN_ID (попытка $GITHUB_RUN_ATTEMPT, коммит $GITHUB_SHA). Run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/$GITHUB_RUN_ID"
+          fi
+          echo "Release asset: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+      - name: Auto-rerun on dead channel (fresh runner, max 3 attempts)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT_NO: ${{ inputs.attempt_no || '1' }}
+        run: |
+          if find data/raw -name '*.parquet' -print -quit 2>/dev/null | grep -q .; then
+            echo "Партиции собраны — перезапуск не нужен."
+            exit 0
+          fi
+          if [ "$ATTEMPT_NO" -ge 3 ]; then
+            echo "::error::Канал мёртв даже после $ATTEMPT_NO попыток на свежих раннерах — сдаюсь (см. issue выше)."
+            exit 0
+          fi
+          NEXT_ATTEMPT=$((ATTEMPT_NO + 1))
+          echo "Партиций нет (попытка $ATTEMPT_NO): диспатчу свежий раннер, попытка $NEXT_ATTEMPT"
+          gh workflow run moex-live-probe.yml --ref "$GITHUB_REF_NAME" \
+            -f eod_date="${EOD_DATE}" -f options_date="${OPTIONS_DATE}" -f attempt_no="$NEXT_ATTEMPT"

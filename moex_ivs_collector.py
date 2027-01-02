@@ -208,9 +208,11 @@ SPOT_SOURCES: list[dict[str, Any]] = [
     # дату не фильтрует и тянет историю с начала листинга (run#16: FORTS с 2022 года).
     {"ticker": "IMOEX", "paths": [
         "history/engines/stock/markets/index/securities/IMOEX?from={d}&till={d}",
+        "history/engines/stock/markets/index/boards/SNDX/securities/IMOEX?from={d}&till={d}",
         "history/engines/stock/markets/index/securities/IMOEX?date={d}"]},
     {"ticker": "RTSI", "paths": [
         "history/engines/stock/markets/index/boards/RTSI/securities/RTSI?from={d}&till={d}",
+        "history/engines/stock/markets/index/boards/SNDX/securities/RTSI?from={d}&till={d}",
         "history/engines/stock/markets/index/boards/RTSI/securities/RTSI?date={d}"]},
     # Валюты: CETS-доска мертва (run#14/#15: HTML/пусто), selt отдаёт 0 строк — USDRUBF/EURRUBF/CNYRUBF
     # по сути FORTS-фьючерсы: основной кандидат — FORTS from/till, затем FORTS ?date=, CETS — последний фолбэк.
@@ -459,7 +461,10 @@ class ISSClient:
         (URLError/RequestException/Timeout) пробрасывает вызывающему.
         """
         if self._session is not None:
-            resp = self._session.get(url, timeout=self.timeout, verify=self._verify)
+            # Таймаут кортежем (connect, read): мёртвый канал (ConnectTimeout пачками,
+            # пробы runs 19/20) детектируется за ~5 с вместо 30 — breaker останавливает
+            # прогон за минуты, а не за четверть часа долбёжки в таймаут.
+            resp = self._session.get(url, timeout=(5, self.timeout), verify=self._verify)
             return resp.status_code, resp.headers, resp.content
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
         try:

@@ -331,3 +331,34 @@ def test_live_daemon_survives_transient_runtime_error(tmp_path: Path, monkeypatc
     args = types.SimpleNamespace(out=str(tmp_path), live_interval_s=0, live_cycles=2)
     m._live_daemon(m.ISSClient(min_interval=0.0, timeout=1), args, {})
     assert calls["n"] == 2
+
+
+def test_session_uses_split_connect_read_timeout() -> None:
+    """Session.get получает timeout=(connect 5 c, read 30 c): мёртвый канал ловится за ~5 с, не за 30."""
+    seen: dict = {}
+
+    class _Resp:
+        """Минимальный ответ фейковой сессии."""
+        status_code = 200
+        headers: dict = {}
+        content = b"{}"
+
+    class _FakeSession:
+        """Фейковая requests.Session: запоминает kwargs вызова get."""
+
+        def get(self, url, timeout=None, verify=None):
+            """Возвращает успешный пустой JSON и запоминает таймаут."""
+            seen["timeout"] = timeout
+            return _Resp()
+
+    client = m.ISSClient(min_interval=0.0, retries=1, timeout=30)
+    client._session = _FakeSession()  # type: ignore[method-assign]
+    assert client.get_json("engines") == {}
+    assert seen["timeout"] == (5, 30)
+
+
+def test_spot_sources_have_sndx_board_candidates() -> None:
+    """Индексы IMOEX/RTSI: в кандидатах есть boards/SNDX (документированный паттерн ISS)."""
+    paths = [p for s in m.SPOT_SOURCES for p in s.get("paths", [])]
+    assert any("boards/SNDX/securities/IMOEX" in p for p in paths)
+    assert any("boards/SNDX/securities/RTSI" in p for p in paths)
