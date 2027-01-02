@@ -51,6 +51,9 @@
 | 📡 **Live-доски triple-merge** | statistics + option-calc + модержи по всем сериям хотя бы одного источника, флаг `source` |
 | 🗄 **Raw-колонки ISS** | Все колонки биржи сохраняются как есть (`BOARDID`, `SETTLEPRICEDAY`, `WAPRICE`, …) + блок `raw_extra_columns` в схеме |
 | 🛡 **Анти-бан политика** | Пейсинг запросов, джиттер-бэкофф, уважение `Retry-After`, circuit breaker против троттлинга по IP |
+| 🔌 **Keep-alive транспорт** | `requests.Session`: один TLS-хендшейк на прогон вместо сотен; urllib-fallback одной env-переменной |
+| 🛰 **Live-демон** | `--live-loop`: циклы снимков с персистентным пейсингом (состояние в `.live_state.json`), авто-пауза 15 мин после троттлинга |
+| 🧰 **DevEx** | pytest + ruff + mypy в CI, `pyproject.toml`, Docker-образ с российским CA для RU-хоста |
 | 💾 **Идемпотентность** | Атомарная перезапись партиций, `run_report.csv` с ожидаемым/фактическим числом строк |
 | 🧪 **Офлайн selftest** | Полный прогон на фейковом ISS без сети — зелёный за секунды |
 
@@ -69,7 +72,7 @@ flowchart LR
         KR["KeyRate / Ruonia"]
     end
     subgraph COL["🐍 moex_ivs_collector.py"]
-        CL["ISSClient<br/>пейсинг · бэкофф · breaker"]
+        CL["ISSClient<br/>keep-alive · пейсинг · бэкофф · breaker"]
         CF["Сборщики таблиц<br/>EOD / live / repair"]
         IV["IV-движок Black-76<br/>решатель [1e-4, 5.0]"]
         FIN["Финализация<br/>флаги состояния + quarantine"]
@@ -109,6 +112,13 @@ python moex_ivs_collector.py --mode eod --from 2026-10-01 \
 python moex_ivs_collector.py --mode live \
     --tables options,futures,rates_implied --assets Si --out data/raw
 
+# 5b) Live-демон (продакшн на своём хосте): циклы снимков с персистентным пейсингом
+python moex_ivs_collector.py --mode live --live-loop --live-interval-s 60 \
+    --tables options,futures,rates_implied --assets Si,RI,Eu,BR --out data/raw
+
+# 5c) Docker (RU-хост): образ с российским CA + live-демон из коробки
+docker compose up -d --build
+
 # 6) Добор истории по конкретным SECID
 python moex_ivs_collector.py --repair --repair-secids Si80000BF5 \
     --from 2025-06-02 --till 2025-06-03 --out data/raw
@@ -132,7 +142,7 @@ python moex_ivs_collector.py --repair --repair-secids Si80000BF5 \
 | `rates_implied` | Рыночные ожидания ставок (KK/RR/RF) | `implied_rate`, `implied_ruonia_fwd_pct`, кросс-чек RR↔RF, `series_rank`, `history_epoch` |
 | `rates` | **Только факт ЦБ** | `key_rate`, `ruonia` (реализованная история, SOAP Банка России) |
 | `rvi` | Индекс волатильности RVI | `rvi_value` |
-| `underlying_spot` | Споты базовых активов | `close` |
+| `underlying_spot` | Споты базовых активов (IMOEX/RTSI — индекс, USDRUBF/EURRUBF/CNYRUBF — FORTS `from/till`; живая проверка run#17) | `close` |
 
 ### `options_snapshot` — флаги вместо фильтров
 
@@ -179,7 +189,7 @@ python moex_ivs_collector.py --repair --repair-secids Si80000BF5 \
 
 - **KK**: шаг 0,01 п. (1 пункт = 1000 ₽), экспирация 19:00 в даты заседаний ЦБ, в обращении **два** ближайших контракта; индекс `I = r·100` публикуется ежедневно до 17:00.
 - **RF**: шаг 0,0001 п. (1 ₽), квартальная серия, исполнение — первый торговый день марта/июня/сен/дек; цена исполнения — значение индекса RUONIA Банка России (округление до 4 знаков).
-- **Глубина RR**: по странице RFZ6 серии видны минимум с февраля 2023 (`RRF4`, RUON-1.24); живой скан ISS дал 12 серий на всех пробных датах 2024-09-30…2025-10-01. Пробел по RUON-1.25 (январь 2025) — уточнять сканом.
+- **Глубина RR** (живой скан ISS, run#14): 12 серий на всех датах 2024-09-30…2025-10-01; на 2026-06-15 — только 4 серии (`RRM6…RRU6`), на 2026-10-01 — **0**: линейка RUON сворачивается по мере запуска KK/RF. По странице RFZ6 серии видны минимум с февраля 2023 (`RRF4`, RUON-1.24); пробел по RUON-1.25 (январь 2025) — уточнять сканом.
 
 **Форвардная RUONIA из квартальных RF** (соседние серии):
 
@@ -224,8 +234,9 @@ fwd = ((RF_next / RF_prev) ** (365 / days_between) − 1) · 100   [% годов
 | ⏱ Пейсинг между запросами | **1,0 с** | `--min-interval-s` / env `MOEX_ISS_MIN_INTERVAL_S` |
 | 🔁 Ретраи | 5 попыток, бэкофф с **полным джиттером** (потолок 60 с) | `MAX_RETRIES` |
 | 📩 `Retry-After` | уважаем (секунды и HTTP-дата), потолок 900 с | — |
-| 🛑 **Circuit breaker** | после **3** подряд недоступных запросов прогон останавливается с кодом 3 («похоже на троттлинг/бан IP»), дальнейшие запросы — fail-fast без сети | `--circuit-failures` / env `MOEX_ISS_CIRCUIT_FAILURES` |
+| 🛑 **Circuit breaker** | после **3 провалов в скользящем окне** из 10 последних запросов прогон останавливается с кодом 3 («похоже на троттлинг/бан IP»), дальнейшие запросы — fail-fast без сети | `--circuit-failures` / env `MOEX_ISS_CIRCUIT_FAILURES` |
 | 🧊 Пауза после бана | оператору рекомендуется повтор не раньше чем через **15 минут** (`BLOCK_COOLDOWN_S`) | — |
+| 🔌 Транспорт | `requests.Session` (keep-alive, пул соединений); нет requests или `MOEX_ISS_NO_SESSION=1` — urllib-fallback |
 | 🪪 User-Agent | `MOEX-IVS-Collector/2.1 (+github…)` — честная идентификация | — |
 | 🗂 Справочники | грузятся **один раз за прогон**, не на каждый актив/дату | — |
 
@@ -235,6 +246,11 @@ fwd = ((RF_next / RF_prev) ** (365 / days_between) − 1) · 100   [% годов
 - 📡 Live-режим: каденция между запусками — **не чаще 1 раза в 60 с** (а лучше реже; бесплатный поток всё равно задержан на 15 минут, агрессивный polling ничего не выигрывает).
 - 🌙 При признаках троттлинга (серия таймаутов/429) — пауза ≥15 минут, затем запуск с поднятым `--min-interval-s` (например, 2,0).
 - 📦 Большие EOD-объёмы дробите по датам и запускайте последовательно, а не параллельно.
+
+### 🏠 Хостинг: гибрид
+
+- ☁️ **GitHub Actions** — пробы и диагностика канала (еженедельно по расписанию + по push в ветку). На мёртвом канале breaker останавливает сбор за минуты, а не долбит биржу часами.
+- 🇷🇺 **Свой RU-хост** — продакшн-сбор: `docker compose up -d` (образ с CA Минцифры внутри, live-демон, авто-рестарт). Российский IP для ISS предсказуемее зарубежных диапазонов раннеров.
 
 ---
 
@@ -254,13 +270,17 @@ gu-st.ru» (скрипт живой пробы собирает его авто�
 |---|---|
 | `MOEX_ISS_CA` | Путь к CA-bundle с российским корнем (TLS к iss.moex.com) |
 | `MOEX_ISS_MIN_INTERVAL_S` / `--min-interval-s` | Пауза между запросами ISS, с (анти-бан пейсинг) |
-| `MOEX_ISS_CIRCUIT_FAILURES` / `--circuit-failures` | Останов прогона после N подряд недоступных запросов |
+| `MOEX_ISS_CIRCUIT_FAILURES` / `--circuit-failures` | Останов прогона после N провалов в окне breaker'а (скользящее окно из 10) |
+| `MOEX_ISS_NO_SESSION` | `1` — принудительный urllib-транспорт вместо requests.Session |
+| `MOEX_ISS_PAGE_LIMIT` / `--page-limit` | PAGESIZE пагинации ISS (по умолчанию 100; живой тест run#14: сервер режет `limit=500` до 100 строк — максимум подтверждён) |
 | `--config` | Путь к `ddpm_ivs_dataset_spec.yaml` |
 | `--from` / `--till` | Диапазон EOD-истории |
 | `--tables` | `options,futures,spot,rvi,rates,rates_implied` (подмножество через запятую) |
 | `--assets` | Активы опционов (напр. `Si,RI,Eu,BR`); без флага — все серии справочника |
 | `--rates-csv` / `--rvi-csv` / `--cbr-meetings-csv` | Офлайн-подложки фактов ЦБ / RVI / календаря заседаний |
 | `--no-cbr` / `--no-iv` | Не ходить в SOAP ЦБ / не считать `iv_snapshot` |
+| `--live-loop` / `--live-interval-s` / `--live-cycles` | Live-демон: циклы снимков, минимальный интервал цикла (60 с по умолчанию), лимит циклов (0 = бесконечно) |
+| `--skip-existing` | EOD: даты с уже собранными партициями пропускаются (backfill «дырами» без лишнего трафика) |
 | `-v` | Verbose-лог (попытки запросов и паузы видны в debug) |
 
 ---
@@ -277,7 +297,10 @@ gu-st.ru» (скрипт живой пробы собирает его авто�
 ## 🧪 Тестирование
 
 ```bash
-python moex_ivs_collector.py --selftest   # → "selftest OK"
+python -m pytest -q                        # юнит-тесты без сети (tests/)
+python moex_ivs_collector.py --selftest    # → "selftest OK" (полный офлайн-прогон на фейковом ISS)
+ruff check moex_ivs_collector.py tests/    # линтер
+mypy moex_ivs_collector.py                 # типы — обязательный шаг CI
 ```
 
 Офлайн, без сети: парсер кодов FORTS, Black-76 и решатель IV, `rates_implied`
@@ -295,10 +318,15 @@ breaker на фейковом транспорте. Живая верифика�
 moex_data_loader/
 ├── moex_ivs_collector.py          # 🐍 весь сборщик (stdlib HTTP + pandas/pyarrow)
 ├── ddpm_ivs_dataset_spec.yaml     # 📐 схема датасета DDPM/IVS
-├── requirements.txt               # pandas, pyarrow, PyYAML
+├── requirements.txt               # зависимости продакшна
+├── pyproject.toml                 # 📐 метаданные пакета + конфиги ruff/mypy/pytest
+├── tests/test_collector.py        # 🧪 pytest: парсеры, Black-76, breaker, демон, smoke
+├── Dockerfile                     # 🐳 образ с российским CA (для RU-хоста)
+├── docker-compose.yml             # 🐳 live-демон на своём хосте
 ├── assets/hero-banner.jpg         # 🖼 шапка README
 ├── .github/workflows/
-│   └── moex-live-probe.yml        # 🚦 живая проба: CA, EOD-сэмплы, RR-глубина, отчёт
+│   ├── ci.yml                     # ✅ ruff + pytest + selftest + mypy на каждый push/PR
+│   └── moex-live-probe.yml        # 🚦 живая проба: CA, EOD-сэмплы, RR-глубина, отчёт (еженедельно)
 └── data/raw/                      # 🗄 партиции (gitignored)
     ├── options_snapshot/date=…/Si/_Si.parquet
     ├── futures_snapshot/…

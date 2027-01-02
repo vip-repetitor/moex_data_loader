@@ -1,0 +1,12 @@
+# Продакшн на RU-хосте (гибрид: GitHub Actions — только пробы/диагностика, сбор — здесь).
+services:
+  collector:
+    build: .
+    container_name: moex-ivs-collector
+    restart: unless-stopped
+    command: ["--mode", "live", "--live-loop", "--live-interval-s", "60", "--tables", "options,futures,rates_implied", "--assets", "Si,RI,Eu,BR", "--out", "data/raw"]
+    environment:
+      MOEX_ISS_MIN_INTERVAL_S: "1.0"
+      MOEX_ISS_CIRCUIT_FAILURES: "3"
+    volumes:
+      - ./data/raw:/app/data/raw

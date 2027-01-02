@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, arena/9178da91-moex-data-loader]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest ruff mypy
+      - name: Ruff (линт)
+        run: ruff check moex_ivs_collector.py tests/
+      - name: Pytest (юнит-тесты без сети)
+        run: python -m pytest -q
+      - name: Selftest (офлайн-прогон на фейковом ISS)
+        run: python moex_ivs_collector.py --selftest
+      - name: Mypy (типы)
+        run: mypy moex_ivs_collector.py

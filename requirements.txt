@@ -1,5 +1,6 @@
 pandas>=2.0
 pyarrow
 PyYAML
-# requests/scipy не нужны: HTTP — stdlib urllib, решатель IV — собственная реализация
-# (Ньютон+бисекция). При желании scipy можно поставить рядом, код его не импортирует.
+requests>=2.28
+# HTTP: requests (keep-alive Session) с urllib-fallback; решатель IV — собственная
+# реализация (Ньютон+бисекция), scipy не нужен. Dev-инструменты — pyproject [dev].
